@@ -1,0 +1,17 @@
+fn main(){
+    let mut a = 0;
+    a = hello(a);
+    show(a);
+}
+fn hello(x : i32) -> i32{
+    let mut i = x;
+    let mut b = 3;
+    while(b > 0){
+        i = i + 1;
+        b = b - 1;
+    }
+    return i;
+}
+fn show(x : i32){
+    print(x);
+}
