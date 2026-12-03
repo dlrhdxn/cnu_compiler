@@ -34,11 +34,6 @@ jaf="$output_dir/Main.j"
 classf="$output_dir/Main.class"
 
 rm -f -- \
-    "$output_dir/lexer" \
-    "$output_dir/parser" \
-    "$output_dir/tacgen" \
-    "$output_dir/optimizer" \
-    "$output_dir/jagen" \
     "$logf" \
     "$tokenf" \
     "$astf" \
@@ -47,17 +42,12 @@ rm -f -- \
     "$jaf" \
     "$classf"
 
-g++ -std=c++17 "lexer.c++" -o "$output_dir/lexer"
-g++ -std=c++17 "RDP.c++" -o "$output_dir/parser"
-g++ -std=c++17 "tacgen.c++" -o "$output_dir/tacgen"
-g++ -std=c++17 "optimizer.c++" -o "$output_dir/optimizer"
-g++ -std=c++17 "JAgen.c++" -o "$output_dir/jagen"
 
-"$output_dir/lexer" "$input" "$logf" "$tokenf"
-"$output_dir/parser" "$tokenf" "$logf" "$astf"
-"$output_dir/tacgen" "$astf" "$logf" "$tacrawf"
-"$output_dir/optimizer" "$tacrawf" "$tacf"
-"$output_dir/jagen" "$astf" "$tacf" "$logf" "$jaf"
+"bin/lexer" "$input" "$logf" "$tokenf"
+"bin/parser" "$tokenf" "$logf" "$astf"
+"bin/tacgen" "$astf" "$logf" "$tacrawf"
+"bin/optimizer" "$tacrawf" "$tacf"
+"bin/jagen" "$astf" "$tacf" "$logf" "$jaf"
 python3 "krakatau_v1/assemble.py" -q -out "$output_dir" "$jaf"
 
 echo "Generated: $classf"
