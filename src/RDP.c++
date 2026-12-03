@@ -1,10 +1,15 @@
-#include<iostream>
-#include<fstream>
-#include<vector>
-#include<map>
-#include<set>
-#include<stdexcept>
-#include<string>
+#include <charconv>
+#include <cstdint>
+#include <fstream>
+#include <iostream>
+#include <limits>
+#include <map>
+#include <memory>
+#include <set>
+#include <stdexcept>
+#include <string>
+#include <utility>
+#include <vector>
 #include "json.hpp"
 using namespace std;
 using json = nlohmann::json;
@@ -20,8 +25,15 @@ struct Token{
 struct ParseError{
     Token t;
     int line;
-    ParseError(const Token& t, const int& line): t(t), line(line){};
-    friend ostream& operator<<(ostream& os,const ParseError& e){os << "ERROR at " << e.line << ": " << e.t << '\n'; return os;}
+    string message;
+    ParseError(const Token& t, int line, string message = "")
+        : t(t), line(line), message(std::move(message)) {}
+    friend ostream& operator<<(ostream& os,const ParseError& e){
+        os << "ERROR at " << e.line << ": ";
+        if (e.message.empty()) os << e.t;
+        else os << e.message;
+        return os << '\n';
+    }
 };
 struct SemanticError{
     int tokenIndex;
@@ -75,30 +87,54 @@ json typeToJson(const string& Stype) {
 // Token Reader
 class Reader{
     ifstream stream;
-    streampos pos;
     int line;
-    string tknstr;
     
 public:
-    Reader(const string& path) : stream(path),line(0){};
+    explicit Reader(const string& path) : stream(path), line(0) {
+        if (!stream) {
+            throw runtime_error("cannot open token input: " + path);
+        }
+    }
 
-    //may occur error when read after EOF
     Token peek(){
-        pos = stream.tellg();
-        getline(stream,tknstr); 
-        stream.seekg(pos);
+        const streampos position = stream.tellg();
+        if (position == streampos(-1)) {
+            if (stream.eof()) return {"EOF", ""};
+            throw runtime_error("cannot read token input");
+        }
 
-        Token t;
-        size_t i = tknstr.find('(');
-        // size_t j = tknstr.find(')'); -> rparen 을 먼저 찾음;
-        size_t j = tknstr.length() - 1;
-        t.type = tknstr.substr(0,i);
-        t.value = tknstr.substr(i+2,j-i-3);
+        string text;
+        if (!getline(stream, text)) {
+            const bool atEnd = stream.eof();
+            stream.clear();
+            stream.seekg(position);
+            if (atEnd) return {"EOF", ""};
+            throw runtime_error("cannot read token input");
+        }
+        stream.clear();
+        stream.seekg(position);
+        if (!stream) {
+            throw runtime_error("cannot rewind token input");
+        }
 
-        return t;
+        const size_t delimiter = text.find("('");
+        if (delimiter == string::npos || text.size() < delimiter + 4 ||
+            text.compare(text.size() - 2, 2, "')") != 0) {
+            throw runtime_error("malformed token record at line " +
+                               to_string(line + 1));
+        }
+        return {text.substr(0, delimiter),
+                text.substr(delimiter + 2, text.size() - delimiter - 4)};
     };
-    void advance(){getline(stream,tknstr); line++;};
-    int getnpos(){return line+1;}
+    void advance(){
+        string ignored;
+        if (getline(stream, ignored)) {
+            ++line;
+        } else if (!stream.eof()) {
+            throw runtime_error("cannot read token input");
+        }
+    }
+    int getnpos() const { return line + 1; }
 };
 
 class RDP{
@@ -768,10 +804,29 @@ public:
         if(cur.type == "MINUS"){
             record("unaryExpr");
 
+            const int minusTokenIndex = term("MINUS");
+            cur = r.peek();
+            if (cur.type == "INT") {
+                string magnitude = cur.value;
+                const size_t firstNonZero = magnitude.find_first_not_of('0');
+                magnitude = firstNonZero == string::npos
+                    ? "0"
+                    : magnitude.substr(firstNonZero);
+                if (magnitude == "2147483648") {
+                    const int literalTokenIndex = term("INT");
+                    json node = {
+                        {"node", "IntLiteral"},
+                        {"value", numeric_limits<int32_t>::min()},
+                        {"_tokenIndex", literalTokenIndex}
+                    };
+                    rewind();
+                    return node;
+                }
+            }
             json node = {
                 {"node", "UnaryExpr"},
                 {"op", "-"},
-                {"_tokenIndex", term("MINUS")},
+                {"_tokenIndex", minusTokenIndex},
                 {"operand", unaryExpr()}
             };
 
@@ -850,9 +905,17 @@ public:
         }else if(cur.type == "INT"){
             record("primaryExpr");
 
+            int32_t value = 0;
+            const char* begin = cur.value.data();
+            const char* end = begin + cur.value.size();
+            const auto parsed = from_chars(begin, end, value);
+            if (parsed.ec != errc() || parsed.ptr != end) {
+                throw ParseError(cur, r.getnpos(),
+                                 "integer literal is outside the i32 range");
+            }
             json node = {
                 {"node", "IntLiteral"},
-                {"value", atoi(cur.value.c_str())},
+                {"value", value},
                 {"_tokenIndex", term("INT")}
             };
 
@@ -985,10 +1048,17 @@ public:
 };
 
 class semanticAnalyzer{
+    struct ObservedReturn {
+        int tokenIndex;
+        string type;
+        bool hasValue;
+    };
+
     json& ast;
     SymbolTable st;
     stringstream log; // only record declare & use
     int d = 0;
+    vector<ObservedReturn> observedReturns;
 
 
     [[noreturn]] void fail(int tokenIndex, const string& code) const{
@@ -1029,7 +1099,8 @@ class semanticAnalyzer{
         }
     }
     void declareParameter(json& param){
-        param["id"] = registerVariable(param["name"],param["type"],true,param["_tokenIndex"],"(param)");
+        param["id"] = registerVariable(
+            param["name"], param["type"], false, param["_tokenIndex"], "(param)");
     }
 
     //Node : FnDecl
@@ -1086,6 +1157,7 @@ class semanticAnalyzer{
         const string& name =  function["name"];
         log << "fn " << name << '\n';
         string& expectedReturnType = st.functions[name].returnType;
+        observedReturns.clear();
         st.pushScope();
         ++d;
         for(json& param : function["params"]){
@@ -1097,11 +1169,38 @@ class semanticAnalyzer{
         st.popScope();
         st.popScope();
 
-        if(expectedReturnType == ""){
-            expectedReturnType = returnType;
+        if (expectedReturnType.empty()) {
+            if (returnType.empty()) {
+                for (const auto& observed : observedReturns) {
+                    if (observed.hasValue) {
+                        fail(observed.tokenIndex,
+                             "cannot infer return type for this return; add an explicit return type");
+                    }
+                }
+            } else {
+                expectedReturnType = returnType;
+                function["returnType"] = returnType;
+            }
+        } else if (returnType.empty()) {
+            fail(function, "MISSING_RETURN");
+        } else if (returnType != expectedReturnType) {
+            fail(function, "TYPE_MISMATCH");
         }
-        else if(returnType == "") fail(function, "MISSING_RETURN");
-        else if(returnType != expectedReturnType) fail(function, "TYPE_MISMATCH");        
+
+        for (const auto& observed : observedReturns) {
+            if (observed.hasValue != !expectedReturnType.empty() ||
+                observed.type != expectedReturnType) {
+                fail(observed.tokenIndex, "TYPE_MISMATCH return type");
+            }
+        }
+        if (name == "main") {
+            if (!function.at("params").empty()) {
+                fail(function, "main must have no parameters");
+            }
+            if (!expectedReturnType.empty()) {
+                fail(function, "main must not return a value");
+            }
+        }
         --d;
 
     }
@@ -1130,10 +1229,12 @@ class semanticAnalyzer{
         string kind = statement["node"];
         if(kind == "VarDecl"){
             const string& initType = analyzeExpression(statement["init"]);
-            //on the fly eval
+            const string declaredType = typeFromJson(statement["type"]);
+            if (initType.empty() ||
+                (!declaredType.empty() && declaredType != initType)) {
+                fail(statement, "TYPE_MISMATCH variable initializer");
+            }
             statement["type"] = initType;
-            if (initType == "") fail(statement, "TYPE_MISMATCH");
-            else if(statement["type"] != initType) fail(statement, "TYPE_MISMATCH");
             declareLocal(statement,initType);
             return "";
         }
@@ -1163,11 +1264,21 @@ class semanticAnalyzer{
         }
         if(kind == "ReturnStmt"){
             json& value = statement["value"];
-            if(!value.is_null()) return analyzeExpression(value);
-            return "";
+            const string returnType = value.is_null()
+                ? ""
+                : analyzeExpression(value);
+            observedReturns.push_back({
+                statement.value("_tokenIndex", -1),
+                returnType,
+                !value.is_null()
+            });
+            return returnType;
         }
         if(kind == "PrintStmt"){
-            analyzeExpression(statement.at("value"));
+            const string valueType = analyzeExpression(statement.at("value"));
+            if (valueType != "i32" && valueType != "bool") {
+                fail(statement, "TYPE_MISMATCH print expression");
+            }
             return "";
         }
         if(kind == "ExprStmt"){
@@ -1199,8 +1310,8 @@ class semanticAnalyzer{
             } 
 
             json& arguments = expression["args"];
-            int cnt = arguments.size();
-            int expectedcnt = function->second.parameterTypes.size();
+            const size_t cnt = arguments.size();
+            const size_t expectedcnt = function->second.parameterTypes.size();
 
             if(cnt > expectedcnt) fail(expression, "too many args");
             else if(cnt < expectedcnt) fail(expression, "few args");
@@ -1277,6 +1388,62 @@ class semanticAnalyzer{
         fail(expression, "[UNREACHABLE] Not expr kind of " + kind);
     }
 
+    static void collectTypeDependencies(const json& node, set<string>& names) {
+        if (node.is_object()) {
+            if (node.value("node", string()) == "ExprStmt") {
+                const json* expression = &node.at("expr");
+                while (expression->value("node", string()) == "ParenExpr") {
+                    expression = &expression->at("expr");
+                }
+                if (expression->value("node", string()) == "CallExpr") {
+                    for (const json& argument : expression->at("args")) {
+                        collectTypeDependencies(argument, names);
+                    }
+                    return;
+                }
+            }
+            if (node.value("node", string()) == "CallExpr") {
+                names.insert(node.at("name").get<string>());
+            }
+            for (const auto& item : node.items()) {
+                collectTypeDependencies(item.value(), names);
+            }
+        } else if (node.is_array()) {
+            for (const json& child : node) {
+                collectTypeDependencies(child, names);
+            }
+        }
+    }
+
+    void analyzeInDependencyOrder(
+        json& function,
+        const map<string, json*>& functions,
+        map<string, int>& visitState
+    ) {
+        const string name = function.at("name").get<string>();
+        int& state = visitState[name];
+        if (state == 2) return;
+        if (state == 1) {
+            fail(function,
+                 "cannot infer recursive return type; add an explicit return type");
+        }
+        state = 1;
+
+        set<string> calledFunctions;
+        collectTypeDependencies(function.at("body"), calledFunctions);
+        for (const string& calledName : calledFunctions) {
+            const auto callee = functions.find(calledName);
+            if (callee == functions.end() ||
+                !callee->second->at("returnType").is_null()) {
+                continue;
+            }
+            analyzeInDependencyOrder(*callee->second, functions, visitState);
+        }
+
+        analyzeFunction(function);
+        state = 2;
+    }
+
 public:
     explicit semanticAnalyzer(json& program) : ast(program){}
 
@@ -1286,9 +1453,14 @@ public:
 
     void Program(){
         registerFunctions();
+        map<string, json*> functions;
         for(json& function : ast["functions"]){
-            analyzeFunction(function);
-        } 
+            functions.emplace(function.at("name").get<string>(), &function);
+        }
+        map<string, int> visitState;
+        for(json& function : ast["functions"]){
+            analyzeInDependencyOrder(function, functions, visitState);
+        }
     }
     string getlog(){
         return log.str();
@@ -1313,43 +1485,56 @@ void removeTokenInfo(json& value) {
 
 int main(int argc, char* argv[]){
 
-    if(argc != 4){cout << argv[0] << " tokenfile logfile jsonfile"; return -1;}
+    if(argc != 4){
+        cerr << "Usage: " << argv[0] << " <tokenfile> <logfile> <jsonfile>\n";
+        return 1;
+    }
 
-    RDP rdp(argv[1]);
-    semanticAnalyzer* analyzer;
     ofstream logf(argv[2]);
-    ofstream astf;
+    if (!logf) {
+        cerr << "[Parser] cannot open log file: " << argv[2] << '\n';
+        return 1;
+    }
+
+    unique_ptr<RDP> rdp;
+    unique_ptr<semanticAnalyzer> analyzer;
     try{
-        rdp.parse();
-        logf << rdp.getcst();    
+        rdp = make_unique<RDP>(argv[1]);
+        rdp->parse();
+        logf << rdp->getcst();
         logf << "ACCEPT\n";
 
-        json& ast = rdp.getast();
-        analyzer = new semanticAnalyzer(ast);
+        json& ast = rdp->getast();
+        analyzer = make_unique<semanticAnalyzer>(ast);
         analyzer->process();
 
         logf << analyzer->getlog();
         logf << "OK\n";
 
-        // removeTokenInfo(ast);
-        astf.open(argv[3], ios::out | ios::trunc);
+        ofstream astf(argv[3], ios::out | ios::trunc);
+        if (!astf) {
+            throw runtime_error("cannot open AST output: " + string(argv[3]));
+        }
         astf << ast.dump(2) << '\n';
+        if (!astf) {
+            throw runtime_error("failed to write AST output: " +
+                                string(argv[3]));
+        }
 
     }catch(ParseError& e){
-        logf << rdp.getcst();    
+        if (rdp) logf << rdp->getcst();
         logf << e << '\n';
         cerr << "[Parse] " << e << '\n';
         return 1;
     }catch(SemanticError& e){
-        // astf << rdp.getast().dump(2);
-        logf << analyzer->getlog();
+        if (analyzer) logf << analyzer->getlog();
         logf << e << '\n';
         cerr << "[Semantic Analyze] " << e << '\n';
         return 1;
     }catch(exception& e){
-        logf << analyzer->getlog();
-        astf << rdp.getast().dump(2);
-        logf << e.what();
+        if (analyzer) logf << analyzer->getlog();
+        logf << e.what() << '\n';
+        cerr << "[Parser] " << e.what() << '\n';
         return 1;
     }
     return 0;

@@ -3,6 +3,7 @@
 #include <string>
 #include <fstream>
 #include <sstream>
+#include <utility>
 using namespace std;
 
 enum class TokenType {
@@ -93,10 +94,10 @@ Token match(const string& x) {
     // identifier
     if (!x.empty()) {
 
-        if (isalpha(x[0]) || x[0] == '_') {
+        if (isalpha(static_cast<unsigned char>(x[0])) || x[0] == '_') {
 
             for (size_t i = 1; i < x.size(); i++) {
-                if (!isalnum(x[i]) && x[i] != '_')
+                if (!isalnum(static_cast<unsigned char>(x[i])) && x[i] != '_')
                     return {TokenType::MISMATCH, x};
             }
 
@@ -111,7 +112,7 @@ Token match(const string& x) {
         bool valid = true;
 
         for (char c : x) {
-            if (!isdigit(c)) {
+            if (!isdigit(static_cast<unsigned char>(c))) {
                 valid = false;
                 break;
             }
@@ -166,7 +167,7 @@ Token match(const string& x) {
         bool valid = true;
 
         for (char c : x) {
-            if (!isspace(c)) {
+            if (!isspace(static_cast<unsigned char>(c))) {
                 valid = false;
                 break;
             }
@@ -180,50 +181,62 @@ Token match(const string& x) {
     return {TokenType::MISMATCH, x};
 }
 
-const vector<Token> lex(const string& Program) {
+vector<Token> lex(const string& Program) {
 
     vector<Token> tokens;
-
     size_t i = 0;
-    size_t j = 0;
 
     while (i < Program.size()) {
-
-        j = i + 1;
-
-        Token best = {
-            TokenType::MISMATCH,
-            ""
-        };
-
-        // i부터 j까지 계속 늘려본다
-        while (j <= Program.size()) {
-
-            string cur = Program.substr(i, j - i);
-
-            Token token = match(cur);
-
-            if (token.type == TokenType::MISMATCH)
-                break;
-
-            // 지금까지 유효한 가장 긴 token
-            best = token;
-
-            j++;
+        const unsigned char ch = static_cast<unsigned char>(Program[i]);
+        if (isspace(ch)) {
+            ++i;
+            continue;
         }
 
-        // 하나도 매칭되지 않았으면 lexical error
-        if (best.type == TokenType::MISMATCH) {
-            throw pair<int,char>{i,Program[i]};
+        if (Program[i] == '/' && i + 1 < Program.size() &&
+            Program[i + 1] == '/') {
+            while (i < Program.size() && Program[i] != '\n') ++i;
+            continue;
         }
 
-   
-        if(best.type != TokenType::WHITESPACE && best.type != TokenType::COMMENT)
-            tokens.push_back(best);
-        // tokens.push_back(best);
+        if (isalpha(ch) || Program[i] == '_') {
+            const size_t start = i++;
+            while (i < Program.size()) {
+                const unsigned char next =
+                    static_cast<unsigned char>(Program[i]);
+                if (!isalnum(next) && Program[i] != '_') break;
+                ++i;
+            }
+            tokens.push_back(match(Program.substr(start, i - start)));
+            continue;
+        }
 
-        // best가 끝난 위치
-        i += best.value.size();
+        if (isdigit(ch)) {
+            const size_t start = i++;
+            while (i < Program.size() &&
+                   isdigit(static_cast<unsigned char>(Program[i]))) {
+                ++i;
+            }
+            tokens.push_back({TokenType::NUMBER,
+                              Program.substr(start, i - start)});
+            continue;
+        }
+
+        if (i + 1 < Program.size()) {
+            Token twoCharacter = match(Program.substr(i, 2));
+            if (twoCharacter.type != TokenType::MISMATCH) {
+                tokens.push_back(std::move(twoCharacter));
+                i += 2;
+                continue;
+            }
+        }
+
+        Token oneCharacter = match(Program.substr(i, 1));
+        if (oneCharacter.type == TokenType::MISMATCH) {
+            throw pair<size_t, char>{i, Program[i]};
+        }
+        tokens.push_back(std::move(oneCharacter));
+        ++i;
     }
 
     tokens.push_back({TokenType::END, ""});
@@ -275,9 +288,8 @@ constexpr const char* tokenTypeName(TokenType type) {
         case TokenType::COLON:      return "COLON";
         case TokenType::SEMICOLON:  return "SEMI";
 
-        // // SKIP
-        // case TokenType::WHITESPACE: return "WHITESPACE"; 
-        // case TokenType::COMMENT:    return "COMMENT";
+        case TokenType::WHITESPACE: return "WHITESPACE";
+        case TokenType::COMMENT:    return "COMMENT";
         
         case TokenType::END:        return "EOF";
         case TokenType::MISMATCH:   return "MISMATCH";
@@ -291,9 +303,23 @@ constexpr const char* tokenTypeName(TokenType type) {
 }
 
 int main(int argc, char* argv[]){
-    ifstream fin(argv[1]);
-    ofstream fout;
+    if (argc != 4) {
+        cerr << "Usage: " << argv[0]
+             << " <input.mrs> <log.log> <tokens.txt>\n";
+        return 1;
+    }
+
+    ifstream fin(argv[1], ios::binary);
     ofstream logf(argv[2]);
+    if (!fin) {
+        cerr << "[Lexer] cannot open input file: " << argv[1] << '\n';
+        return 1;
+    }
+    if (!logf) {
+        cerr << "[Lexer] cannot open log file: " << argv[2] << '\n';
+        return 1;
+    }
+
     string Program;
 
     stringstream ss;
@@ -303,12 +329,20 @@ int main(int argc, char* argv[]){
     vector<Token> tokens;
     try{
        tokens = lex(Program);
-       fout.open(argv[3], ios::trunc);
     }
-    catch (pair<int, char> e){
+    catch (const pair<size_t, char>& e){
         string msg = "ERROR at " + to_string(e.first) + ": " + "ERROR_CHAR('" + e.second + "')\n";
         cerr << "[Lexer] " << msg;
         logf << msg;
+        return 1;
+    }
+
+    ofstream fout(argv[3], ios::trunc);
+    if (!fout) {
+        const string message = "[Lexer] cannot open token output: " +
+                               string(argv[3]) + '\n';
+        cerr << message;
+        logf << message;
         return 1;
     }
     
@@ -317,6 +351,10 @@ int main(int argc, char* argv[]){
             << "('"
             << t.value
             << "')\n";
+    }
+    if (!fout) {
+        cerr << "[Lexer] failed to write token output: " << argv[3] << '\n';
+        return 1;
     }
     return 0;
 }

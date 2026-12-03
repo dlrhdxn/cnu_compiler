@@ -1,15 +1,22 @@
 #!/usr/bin/env bash
 
-cd "$(dirname "$0")"
+invocation_dir=$PWD
+script_dir=$(cd "$(dirname "$0")" && pwd)
+cd "$script_dir"
 set -euo pipefail
-
-
-input=$1
-output_dir=$2
 
 if [[ $# -ne 2 ]]; then
     echo "Usage: $0 <source.mrs> <output-directory>" >&2
     exit 1
+fi
+
+input=$1
+output_dir=$2
+if [[ "$input" != /* ]]; then
+    input="$invocation_dir/$input"
+fi
+if [[ "$output_dir" != /* ]]; then
+    output_dir="$invocation_dir/$output_dir"
 fi
 
 
@@ -21,7 +28,10 @@ fi
 
 
 
-mkdir -p "$output_dir" 2>/dev/null
+if ! mkdir -p "$output_dir"; then
+    echo "Cannot create output directory: $output_dir" >&2
+    exit 1
+fi
 
 input_name=${input##*/}
 program_name=${input_name%.*}

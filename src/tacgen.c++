@@ -1,4 +1,5 @@
 #include <fstream>
+#include <filesystem>
 #include <iostream>
 #include <map>
 #include <set>
@@ -307,15 +308,51 @@ int main(int argc, char* argv[]) {
         cerr << "TAC generator: ERROR at -1: " << message << '\n';
         return 1;
     }
+    error_code pathError;
+    const filesystem::path inputPath =
+        filesystem::weakly_canonical(argv[1], pathError);
+    if (pathError) {
+        cerr << "TAC generator: cannot resolve input path: "
+             << pathError.message() << '\n';
+        return 1;
+    }
+    const filesystem::path outputPath =
+        filesystem::weakly_canonical(argv[3], pathError);
+    if (pathError) {
+        cerr << "TAC generator: cannot resolve output path: "
+             << pathError.message() << '\n';
+        return 1;
+    }
+    if (inputPath == outputPath) {
+        cerr << "TAC generator: input AST and TAC output must be different files\n";
+        return 1;
+    }
     
     try {
         json ast = json::parse(input);
         ostringstream generated;
         TacGenerator generator(generated);
         generator.process(ast);
-        ofstream(argv[1], ios::out | ios::trunc) << ast.dump(2); // 순서가 유지되는지는 보장못
+
+        ofstream astOutput(argv[1], ios::out | ios::trunc);
+        if (!astOutput) {
+            throw runtime_error("cannot update AST file: " + string(argv[1]));
+        }
+        astOutput << ast.dump(2) << '\n';
+        astOutput.flush();
+        if (!astOutput) {
+            throw runtime_error("failed to write AST file: " + string(argv[1]));
+        }
+
         ofstream outputFile(argv[3], ios::out | ios::trunc);
+        if (!outputFile) {
+            throw runtime_error("cannot open TAC output: " + string(argv[3]));
+        }
         outputFile << generated.str();
+        outputFile.flush();
+        if (!outputFile) {
+            throw runtime_error("failed to write TAC output: " + string(argv[3]));
+        }
         
     } catch (const TacGenerationError& error) {
         ofstream logf(argv[2]);
@@ -327,6 +364,8 @@ int main(int argc, char* argv[]) {
         cerr << "TAC generator: " << message << '\n';
         return 1;
     } catch (const exception& error) {
+        ofstream logf(argv[2]);
+        if (logf) logf << error.what() << '\n';
         cerr << "TAC generator: " << error.what() << '\n';
         return 1;
     }

@@ -177,6 +177,9 @@ static Instruction parseInstruction(const string& text, int line) {
     if (tokens.size() == 2 && tokens[1] == ":") {
         result.kind = Instruction::Kind::Label;
         result.name = checkedName(tokens[0], line, "label");
+        if (result.name[0] != 'L') {
+            throw OptimizerError(line, "labels must start with 'L'");
+        }
     } else if (tokens[0] == "goto" && tokens.size() == 2) {
         result.kind = Instruction::Kind::Goto;
         result.name = checkedName(tokens[1], line, "label");
@@ -246,6 +249,7 @@ static Instruction parseInstruction(const string& text, int line) {
 
 static vector<Function> readTac(istream& input) {
     vector<Function> functions;
+    set<string> functionNames;
     Function* current = nullptr;
     string text;
     int line = 0;
@@ -264,12 +268,33 @@ static vector<Function> readTac(istream& input) {
             Function function;
             function.header = text;
             function.name = checkedName(tokens[1], line, "function name");
-            for (size_t i = 3; i + 1 < tokens.size(); ++i) {
-                if (tokens[i] == ",") {
-                    continue;
+            if (!functionNames.insert(function.name).second) {
+                throw OptimizerError(line, "duplicate function: " + function.name);
+            }
+            if (tokens.size() > 4) {
+                if ((tokens.size() - 4) % 2 == 0) {
+                    throw OptimizerError(line, "invalid function parameter list");
                 }
-                function.params.push_back(
-                    checkedName(tokens[i], line, "parameter"));
+                set<string> parameterNames;
+                for (size_t i = 3; i + 1 < tokens.size() - 1; i += 2) {
+                    if (tokens[i + 1] != ",") {
+                        throw OptimizerError(
+                            line, "function parameters must be separated by ','");
+                    }
+                    const string parameter =
+                        checkedName(tokens[i], line, "parameter");
+                    if (!parameterNames.insert(parameter).second) {
+                        throw OptimizerError(line, "duplicate parameter: " + parameter);
+                    }
+                    function.params.push_back(parameter);
+                }
+                const string lastParameter =
+                    checkedName(tokens[tokens.size() - 2], line, "parameter");
+                if (!parameterNames.insert(lastParameter).second) {
+                    throw OptimizerError(
+                        line, "duplicate parameter: " + lastParameter);
+                }
+                function.params.push_back(lastParameter);
             }
             functions.push_back(std::move(function));
             current = &functions.back();
@@ -294,6 +319,28 @@ static vector<Function> readTac(istream& input) {
     if (functions.empty()) {
         throw OptimizerError(0, "TAC input contains no functions");
     }
+
+    map<string, const Function*> functionsByName;
+    for (const Function& function : functions) {
+        functionsByName.emplace(function.name, &function);
+    }
+    for (const Function& function : functions) {
+        for (const Instruction& instruction : function.instructions) {
+            if (instruction.kind != Instruction::Kind::Call) {
+                continue;
+            }
+            const auto callee = functionsByName.find(instruction.name);
+            if (callee == functionsByName.end()) {
+                throw OptimizerError(
+                    instruction.line, "undefined function: " + instruction.name);
+            }
+            if (instruction.count != callee->second->params.size()) {
+                throw OptimizerError(
+                    instruction.line,
+                    "wrong argument count for function " + instruction.name);
+            }
+        }
+    }
     return functions;
 }
 
@@ -317,8 +364,11 @@ static vector<BasicBlock> buildCfg(const Function& function) {
         const Instruction& instruction = instructions[i];
         if (instruction.kind == Instruction::Kind::Label &&
             !instruction.name.empty()) {
+            if (!labelInstructions.emplace(instruction.name, i).second) {
+                throw OptimizerError(instruction.line,
+                                     "duplicate label: " + instruction.name);
+            }
             leaders.insert(i);
-            labelInstructions.emplace(instruction.name, i);
         }
         if (isTerminator(instruction) && i + 1 < instructions.size()) {
             leaders.insert(i + 1);
