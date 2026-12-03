@@ -168,6 +168,9 @@ class TacGenerator {
     bool translateStatement(const json& statement) {
         const string kind = statement.at("node").get<string>();
 
+        if (kind == "Block") {
+            return translateBlock(statement);
+        }
         if (kind == "VarDecl") {
             const string value = translateExpression(statement.at("init"));
             emit(variableName(statement) + " = " + value);

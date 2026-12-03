@@ -38,6 +38,7 @@ program_name=${input_name%.*}
 logf="$output_dir/$program_name.log"
 tokenf="$output_dir/token.txt"
 astf="$output_dir/ast.json"
+astoptf="$output_dir/ast.optimized.json"
 tacf="$output_dir/$program_name.tac"
 tacrawf="$output_dir/$program_name.raw.tac"
 jaf="$output_dir/Main.j"
@@ -47,6 +48,7 @@ rm -f -- \
     "$logf" \
     "$tokenf" \
     "$astf" \
+    "$astoptf" \
     "$tacf" \
     "$tacrawf" \
     "$jaf" \
@@ -55,9 +57,10 @@ rm -f -- \
 
 "bin/lexer" "$input" "$logf" "$tokenf"
 "bin/parser" "$tokenf" "$logf" "$astf"
-"bin/tacgen" "$astf" "$logf" "$tacrawf"
+"bin/ast_optimizer" "$astf" "$astoptf"
+"bin/tacgen" "$astoptf" "$logf" "$tacrawf"
 "bin/optimizer" "$tacrawf" "$tacf"
-"bin/jagen" "$astf" "$tacf" "$logf" "$jaf"
+"bin/jagen" "$astoptf" "$tacf" "$logf" "$jaf"
 python3 "krakatau_v1/assemble.py" -q -out "$output_dir" "$jaf"
 
 echo "Generated: $classf"

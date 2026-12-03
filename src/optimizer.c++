@@ -153,6 +153,11 @@ static bool isBinaryOperator(const string& op) {
            op == "==" || op == "!=";
 }
 
+static bool isRelationalOperator(const string& op) {
+    return op == "<" || op == "<=" || op == ">" || op == ">=" ||
+           op == "==" || op == "!=";
+}
+
 static size_t parseCount(const string& text, int line) {
     if (text.empty() ||
         !all_of(text.begin(), text.end(),
@@ -190,7 +195,7 @@ static Instruction parseInstruction(const string& text, int line) {
         result.first = parseOperand(tokens[1], line);
         result.name = checkedName(tokens[3], line, "label");
     } else if (tokens[0] == "if" && tokens.size() == 6 &&
-               isBinaryOperator(tokens[2]) && tokens[4] == "goto") {
+               isRelationalOperator(tokens[2]) && tokens[4] == "goto") {
         result.kind = Instruction::Kind::IfRel;
         result.first = parseOperand(tokens[1], line);
         result.op = tokens[2];
@@ -491,6 +496,46 @@ static bool removeUnreachableBlocks(Function& function) {
     return true;
 }
 
+static bool simplifyControlFlow(Function& function) {
+    vector<bool> redundantBranch(function.instructions.size(), false);
+    set<string> referencedLabels;
+
+    for (size_t i = 0; i < function.instructions.size(); ++i) {
+        const Instruction& instruction = function.instructions[i];
+        if (instruction.kind != Instruction::Kind::Goto &&
+            instruction.kind != Instruction::Kind::If &&
+            instruction.kind != Instruction::Kind::IfFalse &&
+            instruction.kind != Instruction::Kind::IfRel) {
+            continue;
+        }
+        if (i + 1 < function.instructions.size() &&
+            function.instructions[i + 1].kind == Instruction::Kind::Label &&
+            function.instructions[i + 1].name == instruction.name) {
+            redundantBranch[i] = true;
+        } else {
+            referencedLabels.insert(instruction.name);
+        }
+    }
+
+    vector<Instruction> simplified;
+    simplified.reserve(function.instructions.size());
+    for (size_t i = 0; i < function.instructions.size(); ++i) {
+        const Instruction& instruction = function.instructions[i];
+        if (redundantBranch[i] ||
+            (instruction.kind == Instruction::Kind::Label &&
+             (instruction.name.empty() ||
+              !referencedLabels.count(instruction.name)))) {
+            continue;
+        }
+        simplified.push_back(instruction);
+    }
+    if (simplified.size() == function.instructions.size()) {
+        return false;
+    }
+    function.instructions = std::move(simplified);
+    return true;
+}
+
 using ConstantState = map<string, int32_t>;
 
 static int32_t wrapI32(int64_t value) {
@@ -635,6 +680,80 @@ static Operand rewriteOperand(
     return operand;
 }
 
+static bool sameOperand(const Operand& left, const Operand& right) {
+    if (left.constant != right.constant) return false;
+    return left.constant ? left.value == right.value : left.name == right.name;
+}
+
+static void replaceWithCopy(Instruction& instruction, Operand value) {
+    instruction.kind = Instruction::Kind::Copy;
+    instruction.first = std::move(value);
+    instruction.second = {};
+    instruction.op.clear();
+    instruction.name.clear();
+    instruction.count = 0;
+    instruction.hasResult = false;
+}
+
+static bool simplifyBinary(Instruction& instruction) {
+    const Operand& left = instruction.first;
+    const Operand& right = instruction.second;
+    const string& op = instruction.op;
+
+    if (sameOperand(left, right)) {
+        if (op == "-") {
+            replaceWithCopy(instruction, Operand{true, 0, {}});
+            return true;
+        }
+        if (op == "==") {
+            replaceWithCopy(instruction, Operand{true, 1, {}});
+            return true;
+        }
+        if (op == "!=" || op == "<" || op == ">") {
+            replaceWithCopy(instruction, Operand{true, 0, {}});
+            return true;
+        }
+        if (op == "<=" || op == ">=") {
+            replaceWithCopy(instruction, Operand{true, 1, {}});
+            return true;
+        }
+    }
+
+    if (op == "+") {
+        if (right.constant && right.value == 0) {
+            replaceWithCopy(instruction, left);
+            return true;
+        }
+        if (left.constant && left.value == 0) {
+            replaceWithCopy(instruction, right);
+            return true;
+        }
+    } else if (op == "-") {
+        if (right.constant && right.value == 0) {
+            replaceWithCopy(instruction, left);
+            return true;
+        }
+    } else if (op == "*") {
+        if ((left.constant && left.value == 0) ||
+            (right.constant && right.value == 0)) {
+            replaceWithCopy(instruction, Operand{true, 0, {}});
+            return true;
+        }
+        if (right.constant && right.value == 1) {
+            replaceWithCopy(instruction, left);
+            return true;
+        }
+        if (left.constant && left.value == 1) {
+            replaceWithCopy(instruction, right);
+            return true;
+        }
+    } else if (op == "/" && right.constant && right.value == 1) {
+        replaceWithCopy(instruction, left);
+        return true;
+    }
+    return false;
+}
+
 static bool rewriteBlock(
     Function& function,
     const BasicBlock& block,
@@ -646,7 +765,17 @@ static bool rewriteBlock(
         rewriteOperand(instruction.first, state, changed);
         rewriteOperand(instruction.second, state, changed);
 
-        if (instruction.kind == Instruction::Kind::Unary &&
+        if (instruction.kind == Instruction::Kind::Copy &&
+            !instruction.first.constant &&
+            instruction.first.name == instruction.dest) {
+            instruction.kind = Instruction::Kind::Label;
+            instruction.dest.clear();
+            instruction.first = {};
+            instruction.second = {};
+            instruction.name.clear();
+            instruction.op.clear();
+            changed = true;
+        } else if (instruction.kind == Instruction::Kind::Unary &&
             instruction.first.constant) {
             int32_t value;
             if (evaluateUnary(instruction.op, instruction.first.value, value)) {
@@ -657,19 +786,16 @@ static bool rewriteBlock(
                 instruction.op.clear();
                 changed = true;
             }
-        } else if (instruction.kind == Instruction::Kind::Binary &&
-                   instruction.first.constant &&
-                   instruction.second.constant) {
-            int32_t value;
-            if (evaluateBinary(instruction.op, instruction.first.value,
-                               instruction.second.value, value)) {
-                instruction.kind = Instruction::Kind::Copy;
-                instruction.first.constant = true;
-                instruction.first.value = value;
-                instruction.first.name.clear();
-                instruction.second = {};
-                instruction.op.clear();
-                changed = true;
+        } else if (instruction.kind == Instruction::Kind::Binary) {
+            changed |= simplifyBinary(instruction);
+            if (instruction.kind == Instruction::Kind::Binary &&
+                instruction.first.constant && instruction.second.constant) {
+                int32_t value;
+                if (evaluateBinary(instruction.op, instruction.first.value,
+                                   instruction.second.value, value)) {
+                    replaceWithCopy(instruction, Operand{true, value, {}});
+                    changed = true;
+                }
             }
         }
 
@@ -690,6 +816,17 @@ static bool rewriteBlock(
                 instruction.kind = Instruction::Kind::Label;
                 instruction.name.clear();
             }
+            changed = true;
+        } else if (instruction.kind == Instruction::Kind::IfRel &&
+                   sameOperand(instruction.first, instruction.second)) {
+            const string& op = instruction.op;
+            const bool condition = op == "==" || op == "<=" || op == ">=";
+            instruction.kind = condition ? Instruction::Kind::Goto
+                                         : Instruction::Kind::Label;
+            if (!condition) instruction.name.clear();
+            instruction.first = {};
+            instruction.second = {};
+            instruction.op.clear();
             changed = true;
         } else if (instruction.kind == Instruction::Kind::IfRel &&
                    instruction.first.constant &&
@@ -717,7 +854,7 @@ static bool rewriteBlock(
 
 static bool propagateConstants(Function& function) {
     bool anyChange = false;
-    for (int round = 0; round < 8; ++round) {
+    for (;;) {
         const vector<BasicBlock> blocks = buildCfg(function);
         if (blocks.empty()) {
             break;
@@ -725,7 +862,6 @@ static bool propagateConstants(Function& function) {
         vector<ConstantState> incoming(blocks.size());
         vector<ConstantState> outgoing(blocks.size());
         bool dataflowChanged;
-        size_t iterations = 0;
         do {
             dataflowChanged = false;
             for (size_t block = 0; block < blocks.size(); ++block) {
@@ -742,7 +878,7 @@ static bool propagateConstants(Function& function) {
                     dataflowChanged = true;
                 }
             }
-        } while (dataflowChanged && ++iterations < blocks.size() * 4 + 8);
+        } while (dataflowChanged);
 
         bool rewriteChanged = false;
         for (size_t block = 0; block < blocks.size(); ++block) {
@@ -1107,7 +1243,6 @@ static bool ssaConstantPropagation(Function& function) {
     };
 
     bool changed;
-    size_t rounds = 0;
     do {
         changed = false;
         for (size_t block = 0; block < blocks.size(); ++block) {
@@ -1159,7 +1294,7 @@ static bool ssaConstantPropagation(Function& function) {
                 changed = true;
             }
         }
-    } while (changed && ++rounds < blocks.size() * 4 + 8);
+    } while (changed);
 
     for (size_t block = 0; block < blocks.size(); ++block) {
         for (const string& variable : variables) {
@@ -1521,13 +1656,15 @@ static string formatInstruction(const Instruction& instruction) {
 
 static bool optimize(Function& function) {
     bool anyChange = false;
-    for (int round = 0; round < 12; ++round) {
+    for (;;) {
         bool changed = removeUnreachableBlocks(function);
+        changed |= simplifyControlFlow(function);
         changed |= propagateCopies(function);
         changed |= propagateConstants(function);
         changed |= ssaConstantPropagation(function);
         changed |= loopInvariantCodeMotion(function);
         changed |= removeUnreachableBlocks(function);
+        changed |= simplifyControlFlow(function);
         changed |= eliminateDeadCode(function);
         anyChange |= changed;
         if (!changed) {
