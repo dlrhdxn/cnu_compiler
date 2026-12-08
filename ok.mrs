@@ -7,8 +7,13 @@ fn hello(x : i32) -> i32{
     let mut i = x;
     let mut b = 3;
     while(b > 0){
-        i = i + 1;
+        if true {
+            i = i + 1;
+        }
         b = b - 1;
+        if(i == 2){
+            i = i + 1;
+        }
     }
     return i;
 }

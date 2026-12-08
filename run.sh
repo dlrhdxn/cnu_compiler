@@ -12,6 +12,7 @@ fi
 
 input=$1
 output_dir=$2
+bin_dir=${BIN_DIR:-"$script_dir/bin"}
 if [[ "$input" != /* ]]; then
     input="$invocation_dir/$input"
 fi
@@ -38,9 +39,10 @@ program_name=${input_name%.*}
 logf="$output_dir/$program_name.log"
 tokenf="$output_dir/token.txt"
 astf="$output_dir/ast.json"
-astoptf="$output_dir/ast.optimized.json"
 tacf="$output_dir/$program_name.tac"
 tacrawf="$output_dir/$program_name.raw.tac"
+optlogf="$output_dir/$program_name.optimizer.log"
+cfgf="$output_dir/$program_name.cfg.dot"
 jaf="$output_dir/Main.j"
 classf="$output_dir/Main.class"
 
@@ -48,19 +50,21 @@ rm -f -- \
     "$logf" \
     "$tokenf" \
     "$astf" \
-    "$astoptf" \
     "$tacf" \
     "$tacrawf" \
+    "$optlogf" \
+    "$cfgf" \
     "$jaf" \
     "$classf"
 
 
-"bin/lexer" "$input" "$logf" "$tokenf"
-"bin/parser" "$tokenf" "$logf" "$astf"
-"bin/ast_optimizer" "$astf" "$astoptf"
-"bin/tacgen" "$astoptf" "$logf" "$tacrawf"
-"bin/optimizer" "$tacrawf" "$tacf"
-"bin/jagen" "$astoptf" "$tacf" "$logf" "$jaf"
+"$bin_dir/lexer" "$input" "$logf" "$tokenf"
+"$bin_dir/parser" "$tokenf" "$logf" "$astf"
+"$bin_dir/tacgen" "$astf" "$logf" "$tacrawf"
+"$bin_dir/optimizer" "$tacrawf" "$tacf" --log "$optlogf" --cfg "$cfgf"
+"$bin_dir/jagen" "$astf" "$tacf" "$logf" "$jaf"
 python3 "krakatau_v1/assemble.py" -q -out "$output_dir" "$jaf"
 
 echo "Generated: $classf"
+echo "Optimizer report: $optlogf"
+echo "Optimized CFG (Graphviz DOT): $cfgf"

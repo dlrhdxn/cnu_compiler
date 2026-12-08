@@ -1,0 +1,31 @@
+digraph CFG {
+  rankdir=TB;
+  node [shape=box,fontname="monospace"];
+  subgraph cluster_0 {
+    label="main";
+    f0_b0 [label="B0 (#1)\nparam 0\nt1 = call hello, 1\nparam t1\ncall show, 1\ngoto #2"];
+    f0_b1 [label="B1 (#2)\nexit"];
+  }
+  f0_b0 -> f0_b1 [label="goto"];
+  subgraph cluster_1 {
+    label="hello";
+    f1_b0 [label="B0 (#1)\ni_1 = x_0\nb_2 = 3\ngoto L1"];
+    f1_b1 [label="B1 (L1)\nt1 = b_2 > 0\nbranch t1 != 0"];
+    f1_b2 [label="B2 (#3)\nt2 = i_1 + 1\ni_1 = t2\nb_2 = b_2 - 1\nt4 = t2 == 2\nbranch t4 != 0"];
+    f1_b3 [label="B3 (#4)\ni_1 = t2 + 1\ngoto L1"];
+    f1_b4 [label="B4 (L2)\nreturn i_1"];
+    f1_b5 [label="B5 (#7)\nexit"];
+  }
+  f1_b0 -> f1_b1 [label="goto"];
+  f1_b1 -> f1_b2 [label="true"];
+  f1_b1 -> f1_b4 [label="false"];
+  f1_b2 -> f1_b3 [label="true"];
+  f1_b2 -> f1_b1 [label="false"];
+  f1_b3 -> f1_b1 [label="goto"];
+  subgraph cluster_2 {
+    label="show";
+    f2_b0 [label="B0 (#1)\nprint_i32 x_0\ngoto #2"];
+    f2_b1 [label="B1 (#2)\nexit"];
+  }
+  f2_b0 -> f2_b1 [label="goto"];
+}

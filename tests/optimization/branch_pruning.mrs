@@ -1,0 +1,13 @@
+// Expected output:
+// 2
+fn main() {
+    if false {
+        print(88);
+    }
+
+    while false {
+        print(77);
+    }
+
+    print(2);
+}

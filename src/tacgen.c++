@@ -1,7 +1,7 @@
 #include <fstream>
-#include <filesystem>
 #include <iostream>
 #include <map>
+#include <optional>
 #include <set>
 #include <stdexcept>
 #include <sstream>
@@ -12,6 +12,16 @@
 using json = nlohmann::json;
 using namespace std;
 
+static bool isArrayType(const string& type) {
+    return type.size() >= 5 && type.front() == '[' && type.back() == ']';
+}
+
+static string arrayElementType(const string& type) {
+    const size_t separator = type.rfind(';');
+    return isArrayType(type) && separator != string::npos
+        ? type.substr(1, separator - 1) : string();
+}
+
 class TacGenerationError : public runtime_error {
 public:
     int tokenIndex;
@@ -21,10 +31,16 @@ public:
 };
 
 class TacGenerator {
+    struct LoopTargets {
+        string breakLabel;
+        string continueLabel;
+    };
+
     ostream& out;
     int tempIndex = 0;
     int labelIndex = 0;
     map<string, string> functionNames;
+    vector<LoopTargets> loopStack;
 
     static bool isTacReserved(const string& name) {
         static const set<string> reserved = {
@@ -44,6 +60,28 @@ class TacGenerator {
 
     string newLabel() {
         return "L" + to_string(++labelIndex);
+    }
+
+    static bool containsAssignment(const json& expression) {
+        if (expression.is_object()) {
+            const string kind = expression.value("node", string());
+            if (kind == "AssignExpr" || kind == "CompoundAssignExpr" ||
+                kind == "IncDecExpr") {
+                return true;
+            }
+            for (const auto& [key, child] : expression.items()) {
+                if (containsAssignment(child)) {
+                    return true;
+                }
+            }
+        } else if (expression.is_array()) {
+            for (const json& child : expression) {
+                if (containsAssignment(child)) {
+                    return true;
+                }
+            }
+        }
+        return false;
     }
 
     void emit(const string& code) {
@@ -88,6 +126,39 @@ class TacGenerator {
         if (kind == "ParenExpr") {
             return translateExpression(expression.at("expr"));
         }
+        if (kind == "ArrayLiteral") {
+            const string elementType = arrayElementType(expression.at("type").get<string>());
+            const json& elements = expression.at("elements");
+            const string array = newTemp();
+            emit(array + " = newarray " + elementType + " " + to_string(elements.size()));
+            for (size_t i = 0; i < elements.size(); ++i) {
+                const string value = translateExpression(elements[i]);
+                emit(array + "[" + to_string(i) + "] = " + value);
+            }
+            return array;
+        }
+        if (kind == "ArrayRepeatExpr") {
+            const string elementType = arrayElementType(expression.at("type").get<string>());
+            const int32_t length = expression.at("length").get<int32_t>();
+            const string array = newTemp();
+            emit(array + " = newarray " + elementType + " " + to_string(length));
+            const string value = translateExpression(expression.at("value"));
+            emit("arrayfill " + array + " " + value);
+            return array;
+        }
+        if (kind == "IndexExpr") {
+            const string array = translateExpression(expression.at("array"));
+            const string index = translateExpression(expression.at("index"));
+            const string result = newTemp();
+            emit(result + " = " + array + "[" + index + "]");
+            return result;
+        }
+        if (kind == "ArrayLenExpr") {
+            const string array = translateExpression(expression.at("array"));
+            const string result = newTemp();
+            emit(result + " = arraylength " + array);
+            return result;
+        }
         if (kind == "UnaryExpr") {
             const string operand = translateExpression(expression.at("operand"));
             const string result = newTemp();
@@ -117,7 +188,12 @@ class TacGenerator {
                 return result;
             }
 
-            const string left = translateExpression(expression.at("left"));
+            string left = translateExpression(expression.at("left"));
+            if (containsAssignment(expression.at("right"))) {
+                const string savedLeft = newTemp();
+                emit(savedLeft + " = " + left);
+                left = savedLeft;
+            }
             const string right = translateExpression(expression.at("right"));
             const string result = newTemp();
             emit(result + " = " + left + " " + op + " " + right);
@@ -128,13 +204,74 @@ class TacGenerator {
             while (target->at("node") == "ParenExpr") {
                 target = &target->at("expr");
             }
+            if (target->at("node") == "IndexExpr") {
+                const string array = translateExpression(target->at("array"));
+                const string index = translateExpression(target->at("index"));
+                const string value = translateExpression(expression.at("value"));
+                emit(array + "[" + index + "] = " + value);
+                return value;
+            }
             if (target->at("node") != "Identifier") {
                 fail(*target, "assignment target is not an identifier");
             }
             const string value = translateExpression(expression.at("value"));
             const string destination = variableName(*target);
-            emit(destination + " = " + value);
+            const string type = target->at("type").get<string>();
+            emit(destination + (isArrayType(type) ? " = arraycopy " : " = ") + value);
             return destination;
+        }
+        if (kind == "CompoundAssignExpr") {
+            const json* target = &expression.at("target");
+            while (target->at("node") == "ParenExpr") {
+                target = &target->at("expr");
+            }
+            const string kind = target->at("node").get<string>();
+            if (kind != "Identifier" && kind != "IndexExpr") {
+                fail(*target, "compound assignment target is not an identifier");
+            }
+            const string previous = newTemp();
+            string destination, array, index;
+            if (kind == "Identifier") {
+                destination = variableName(*target);
+                emit(previous + " = " + destination);
+            } else {
+                array = translateExpression(target->at("array"));
+                index = translateExpression(target->at("index"));
+                emit(previous + " = " + array + "[" + index + "]");
+            }
+            const string right = translateExpression(expression.at("value"));
+            const string result = newTemp();
+            const string op = expression.at("op").get<string>();
+            emit(result + " = " + previous + " " + op.substr(0, op.size() - 1) + " " + right);
+            if (kind == "Identifier") emit(destination + " = " + result);
+            else emit(array + "[" + index + "] = " + result);
+            return result;
+        }
+        if (kind == "IncDecExpr") {
+            const json* target = &expression.at("target");
+            while (target->at("node") == "ParenExpr") {
+                target = &target->at("expr");
+            }
+            const string kind = target->at("node").get<string>();
+            if (kind != "Identifier" && kind != "IndexExpr") {
+                fail(*target, "increment/decrement target is not an identifier");
+            }
+            const string previous = newTemp();
+            const string result = newTemp();
+            string destination, array, index;
+            if (kind == "Identifier") {
+                destination = variableName(*target);
+                emit(previous + " = " + destination);
+            } else {
+                array = translateExpression(target->at("array"));
+                index = translateExpression(target->at("index"));
+                emit(previous + " = " + array + "[" + index + "]");
+            }
+            const string op = expression.at("op") == "++" ? "+" : "-";
+            emit(result + " = " + previous + " " + op + " 1");
+            if (kind == "Identifier") emit(destination + " = " + result);
+            else emit(array + "[" + index + "] = " + result);
+            return expression.at("prefix").get<bool>() ? result : previous;
         }
         if (kind == "CallExpr") {
             const json& arguments = expression.at("args");
@@ -156,13 +293,30 @@ class TacGenerator {
         fail(expression, "unsupported expression node: " + kind);
     }
 
-    bool translateBlock(const json& block) {
-        for (const json& statement : block.at("stmts")) {
-            if (translateStatement(statement)) {
-                return true;
+    bool translateBlock(const json& block, const string& resumeLabel = "",
+                        optional<size_t> resumeBefore = nullopt) {
+        const json& statements = block.at("stmts");
+        if (resumeBefore && *resumeBefore > statements.size()) {
+            fail(block, "loop continuation point is outside its body");
+        }
+
+        bool terminates = false;
+        bool resumeEmitted = false;
+        for (size_t i = 0; i < statements.size(); ++i) {
+            if (resumeBefore && i == *resumeBefore) {
+                emitLabel(resumeLabel);
+                terminates = false;
+                resumeEmitted = true;
+            }
+            if (!terminates) {
+                terminates = translateStatement(statements[i]);
             }
         }
-        return false;
+        if (resumeBefore && !resumeEmitted && *resumeBefore == statements.size()) {
+            emitLabel(resumeLabel);
+            terminates = false;
+        }
+        return terminates;
     }
 
     bool translateStatement(const json& statement) {
@@ -173,7 +327,9 @@ class TacGenerator {
         }
         if (kind == "VarDecl") {
             const string value = translateExpression(statement.at("init"));
-            emit(variableName(statement) + " = " + value);
+            const string type = statement.at("type").is_string()
+                ? statement.at("type").get<string>() : string();
+            emit(variableName(statement) + (isArrayType(type) ? " = arraycopy " : " = ") + value);
             return false;
         }
         if (kind == "ExprStmt") {
@@ -196,6 +352,14 @@ class TacGenerator {
             } else {
                 emit("return " + translateExpression(statement.at("value")));
             }
+            return true;
+        }
+        if (kind == "BreakStmt" || kind == "ContinueStmt") {
+            if (loopStack.empty()) {
+                fail(statement, kind == "BreakStmt" ? "break outside loop" : "continue outside loop");
+            }
+            const LoopTargets& loop = loopStack.back();
+            emit("goto " + (kind == "BreakStmt" ? loop.breakLabel : loop.continueLabel));
             return true;
         }
         if (kind == "IfStmt") {
@@ -231,10 +395,19 @@ class TacGenerator {
         if (kind == "WhileStmt") {
             const string start = newLabel();
             const string done = newLabel();
+            const bool hasResumePoint = statement.contains("_continueBefore");
+            const string continueTarget = hasResumePoint ? newLabel() : start;
             emitLabel(start);
             const string condition = translateExpression(statement.at("cond"));
             emit("ifFalse " + condition + " goto " + done);
-            const bool bodyTerminates = translateBlock(statement.at("body"));
+            loopStack.push_back({done, continueTarget});
+            optional<size_t> resumeBefore;
+            if (hasResumePoint) {
+                resumeBefore = statement.at("_continueBefore").get<size_t>();
+            }
+            const bool bodyTerminates = translateBlock(
+                statement.at("body"), continueTarget, resumeBefore);
+            loopStack.pop_back();
             if (!bodyTerminates) {
                 emit("goto " + start);
             }
@@ -245,9 +418,10 @@ class TacGenerator {
         fail(statement, "unsupported statement node: " + kind);
     }
 
-    void translateFunction(json& function) {
+    void translateFunction(const json& function) {
         tempIndex = 0;
         labelIndex = 0;
+        loopStack.clear();
         
         out << "func " << functionNames.at(function.at("name").get<string>()) << '(';
         bool first = true;
@@ -261,10 +435,9 @@ class TacGenerator {
         out << ")\n";
         translateBlock(function.at("body"));
         out << "endfunc\n";
-        function["maxTemp"] = tempIndex;
     }
 
-    void trannslateProgram(json& program){
+    void trannslateProgram(const json& program){
         if (program.at("node") != "Program") {
             throw runtime_error("input JSON root must be a Program node");
         }
@@ -286,7 +459,7 @@ class TacGenerator {
             functionNames.emplace(name, tacName);
         }
 
-        for (json& function : program.at("functions")) {
+        for (const json& function : program.at("functions")) {
             translateFunction(function);
         }
     }
@@ -294,7 +467,7 @@ class TacGenerator {
 public:
     explicit TacGenerator(ostream& output) : out(output) {}
 
-    void process(json& program) {
+    void process(const json& program) {
         trannslateProgram(program);
     }
 };
@@ -305,48 +478,24 @@ int main(int argc, char* argv[]) {
         return 1;
     }
 
+    ofstream logf(argv[2], ios::out | ios::trunc);
+    if (!logf) {
+        cerr << "TAC generator: cannot open log file: " << argv[2] << '\n';
+        return 1;
+    }
+
     ifstream input(argv[1]);
     if (!input) {
         const string message = "cannot open input file: " + string(argv[1]);
         cerr << "TAC generator: ERROR at -1: " << message << '\n';
         return 1;
     }
-    error_code pathError;
-    const filesystem::path inputPath =
-        filesystem::weakly_canonical(argv[1], pathError);
-    if (pathError) {
-        cerr << "TAC generator: cannot resolve input path: "
-             << pathError.message() << '\n';
-        return 1;
-    }
-    const filesystem::path outputPath =
-        filesystem::weakly_canonical(argv[3], pathError);
-    if (pathError) {
-        cerr << "TAC generator: cannot resolve output path: "
-             << pathError.message() << '\n';
-        return 1;
-    }
-    if (inputPath == outputPath) {
-        cerr << "TAC generator: input AST and TAC output must be different files\n";
-        return 1;
-    }
     
     try {
-        json ast = json::parse(input);
+        const json ast = json::parse(input);
         ostringstream generated;
         TacGenerator generator(generated);
         generator.process(ast);
-
-        ofstream astOutput(argv[1], ios::out | ios::trunc);
-        if (!astOutput) {
-            throw runtime_error("cannot update AST file: " + string(argv[1]));
-        }
-        astOutput << ast.dump(2) << '\n';
-        astOutput.flush();
-        if (!astOutput) {
-            throw runtime_error("failed to write AST file: " + string(argv[1]));
-        }
-
         ofstream outputFile(argv[3], ios::out | ios::trunc);
         if (!outputFile) {
             throw runtime_error("cannot open TAC output: " + string(argv[3]));
@@ -354,21 +503,17 @@ int main(int argc, char* argv[]) {
         outputFile << generated.str();
         outputFile.flush();
         if (!outputFile) {
-            throw runtime_error("failed to write TAC output: " + string(argv[3]));
+            throw runtime_error("failed while writing TAC output: " + string(argv[3]));
         }
         
     } catch (const TacGenerationError& error) {
-        ofstream logf(argv[2]);
         const string message = "ERROR at " + to_string(error.tokenIndex) +
                                ": " + error.what();
-        if (logf) {
-            logf << message << '\n';
-        }
+        logf << message << '\n';
         cerr << "TAC generator: " << message << '\n';
         return 1;
     } catch (const exception& error) {
-        ofstream logf(argv[2]);
-        if (logf) logf << error.what() << '\n';
+        logf << error.what() << '\n';
         cerr << "TAC generator: " << error.what() << '\n';
         return 1;
     }

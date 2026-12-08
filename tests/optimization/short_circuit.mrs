@@ -1,0 +1,17 @@
+// Expected output:
+// false
+// true
+// 99
+// true
+// true
+fn side_effect() -> bool {
+    print(99);
+    return true;
+}
+
+fn main() {
+    print(false && side_effect());
+    print(true || side_effect());
+    print(true && side_effect());
+    print(false || true);
+}

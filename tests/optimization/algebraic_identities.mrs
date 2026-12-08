@@ -1,0 +1,12 @@
+// Expected output:
+// 42
+fn simplify(value: i32) -> i32 {
+    let shifted = value + 0;
+    let scaled = shifted * 1;
+    let restored = scaled - 0;
+    return restored / 1;
+}
+
+fn main() {
+    print(simplify(42));
+}

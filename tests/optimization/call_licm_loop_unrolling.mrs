@@ -1,0 +1,29 @@
+// Expected output:
+// -1589934592
+fn add(value: i32) -> i32 {
+    return value * 2 + 1;
+}
+
+fn calculate(value: i32) -> i32 {
+    let mut index: i32 = 0;
+    let mut total: i32 = 0;
+
+    while index < 10000 {
+        if true {
+            total = total + add(value);
+        }
+        index = index + 1;
+    }
+
+    return total;
+}
+
+fn main() {
+    let mut rounds: i32 = 0;
+    let mut total: i32 = 0;
+    while rounds < 100000 {
+        total = total + calculate(3);
+        rounds = rounds + 1;
+    }
+    print(total);
+}

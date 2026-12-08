@@ -1,0 +1,358 @@
+{
+  "functions": [
+    {
+      "_tokenIndex": 2,
+      "body": {
+        "node": "Block",
+        "stmts": [
+          {
+            "_nameTokenIndex": 8,
+            "_tokenIndex": 6,
+            "id": 0,
+            "init": {
+              "_tokenIndex": 10,
+              "node": "IntLiteral",
+              "type": "i32",
+              "value": 0
+            },
+            "mutable": true,
+            "name": "a",
+            "node": "VarDecl",
+            "type": null
+          },
+          {
+            "expr": {
+              "_tokenIndex": 13,
+              "node": "AssignExpr",
+              "target": {
+                "_tokenIndex": 12,
+                "decl": 0,
+                "name": "a",
+                "node": "Identifier",
+                "type": "i32"
+              },
+              "type": "i32",
+              "value": {
+                "_tokenIndex": 14,
+                "args": [
+                  {
+                    "_tokenIndex": 16,
+                    "decl": 0,
+                    "name": "a",
+                    "node": "Identifier",
+                    "type": "i32"
+                  }
+                ],
+                "name": "hello",
+                "node": "CallExpr",
+                "type": "i32"
+              }
+            },
+            "node": "ExprStmt"
+          },
+          {
+            "expr": {
+              "_tokenIndex": 19,
+              "args": [
+                {
+                  "_tokenIndex": 21,
+                  "decl": 0,
+                  "name": "a",
+                  "node": "Identifier",
+                  "type": "i32"
+                }
+              ],
+              "name": "show",
+              "node": "CallExpr",
+              "type": null
+            },
+            "node": "ExprStmt"
+          }
+        ]
+      },
+      "maxID": 0,
+      "name": "main",
+      "node": "FnDecl",
+      "params": [],
+      "returnType": null
+    },
+    {
+      "_tokenIndex": 26,
+      "body": {
+        "node": "Block",
+        "stmts": [
+          {
+            "_nameTokenIndex": 37,
+            "_tokenIndex": 35,
+            "id": 1,
+            "init": {
+              "_tokenIndex": 39,
+              "decl": 0,
+              "name": "x",
+              "node": "Identifier",
+              "type": "i32"
+            },
+            "mutable": true,
+            "name": "i",
+            "node": "VarDecl",
+            "type": null
+          },
+          {
+            "_nameTokenIndex": 43,
+            "_tokenIndex": 41,
+            "id": 2,
+            "init": {
+              "_tokenIndex": 45,
+              "node": "IntLiteral",
+              "type": "i32",
+              "value": 3
+            },
+            "mutable": true,
+            "name": "b",
+            "node": "VarDecl",
+            "type": null
+          },
+          {
+            "_tokenIndex": 47,
+            "body": {
+              "node": "Block",
+              "stmts": [
+                {
+                  "_tokenIndex": 54,
+                  "cond": {
+                    "node": "BoolLiteral",
+                    "type": "bool",
+                    "value": true
+                  },
+                  "else": null,
+                  "node": "IfStmt",
+                  "then": {
+                    "node": "Block",
+                    "stmts": [
+                      {
+                        "expr": {
+                          "_tokenIndex": 58,
+                          "node": "AssignExpr",
+                          "target": {
+                            "_tokenIndex": 57,
+                            "decl": 1,
+                            "name": "i",
+                            "node": "Identifier",
+                            "type": "i32"
+                          },
+                          "type": "i32",
+                          "value": {
+                            "_tokenIndex": 60,
+                            "left": {
+                              "_tokenIndex": 59,
+                              "decl": 1,
+                              "name": "i",
+                              "node": "Identifier",
+                              "type": "i32"
+                            },
+                            "node": "BinaryExpr",
+                            "op": "+",
+                            "right": {
+                              "_tokenIndex": 61,
+                              "node": "IntLiteral",
+                              "type": "i32",
+                              "value": 1
+                            },
+                            "type": "i32"
+                          }
+                        },
+                        "node": "ExprStmt"
+                      }
+                    ]
+                  }
+                },
+                {
+                  "expr": {
+                    "_tokenIndex": 65,
+                    "node": "AssignExpr",
+                    "target": {
+                      "_tokenIndex": 64,
+                      "decl": 2,
+                      "name": "b",
+                      "node": "Identifier",
+                      "type": "i32"
+                    },
+                    "type": "i32",
+                    "value": {
+                      "_tokenIndex": 67,
+                      "left": {
+                        "_tokenIndex": 66,
+                        "decl": 2,
+                        "name": "b",
+                        "node": "Identifier",
+                        "type": "i32"
+                      },
+                      "node": "BinaryExpr",
+                      "op": "-",
+                      "right": {
+                        "_tokenIndex": 68,
+                        "node": "IntLiteral",
+                        "type": "i32",
+                        "value": 1
+                      },
+                      "type": "i32"
+                    }
+                  },
+                  "node": "ExprStmt"
+                },
+                {
+                  "_tokenIndex": 70,
+                  "cond": {
+                    "expr": {
+                      "_tokenIndex": 73,
+                      "left": {
+                        "_tokenIndex": 72,
+                        "decl": 1,
+                        "name": "i",
+                        "node": "Identifier",
+                        "type": "i32"
+                      },
+                      "node": "BinaryExpr",
+                      "op": "==",
+                      "right": {
+                        "_tokenIndex": 74,
+                        "node": "IntLiteral",
+                        "type": "i32",
+                        "value": 2
+                      },
+                      "type": "bool"
+                    },
+                    "node": "ParenExpr",
+                    "type": "bool"
+                  },
+                  "else": null,
+                  "node": "IfStmt",
+                  "then": {
+                    "node": "Block",
+                    "stmts": [
+                      {
+                        "expr": {
+                          "_tokenIndex": 78,
+                          "node": "AssignExpr",
+                          "target": {
+                            "_tokenIndex": 77,
+                            "decl": 1,
+                            "name": "i",
+                            "node": "Identifier",
+                            "type": "i32"
+                          },
+                          "type": "i32",
+                          "value": {
+                            "_tokenIndex": 80,
+                            "left": {
+                              "_tokenIndex": 79,
+                              "decl": 1,
+                              "name": "i",
+                              "node": "Identifier",
+                              "type": "i32"
+                            },
+                            "node": "BinaryExpr",
+                            "op": "+",
+                            "right": {
+                              "_tokenIndex": 81,
+                              "node": "IntLiteral",
+                              "type": "i32",
+                              "value": 1
+                            },
+                            "type": "i32"
+                          }
+                        },
+                        "node": "ExprStmt"
+                      }
+                    ]
+                  }
+                }
+              ]
+            },
+            "cond": {
+              "expr": {
+                "_tokenIndex": 50,
+                "left": {
+                  "_tokenIndex": 49,
+                  "decl": 2,
+                  "name": "b",
+                  "node": "Identifier",
+                  "type": "i32"
+                },
+                "node": "BinaryExpr",
+                "op": ">",
+                "right": {
+                  "_tokenIndex": 51,
+                  "node": "IntLiteral",
+                  "type": "i32",
+                  "value": 0
+                },
+                "type": "bool"
+              },
+              "node": "ParenExpr",
+              "type": "bool"
+            },
+            "node": "WhileStmt"
+          },
+          {
+            "_tokenIndex": 85,
+            "node": "ReturnStmt",
+            "value": {
+              "_tokenIndex": 86,
+              "decl": 1,
+              "name": "i",
+              "node": "Identifier",
+              "type": "i32"
+            }
+          }
+        ]
+      },
+      "maxID": 2,
+      "name": "hello",
+      "node": "FnDecl",
+      "params": [
+        {
+          "_tokenIndex": 28,
+          "id": 0,
+          "name": "x",
+          "node": "Param",
+          "type": "i32"
+        }
+      ],
+      "returnType": "i32"
+    },
+    {
+      "_tokenIndex": 90,
+      "body": {
+        "node": "Block",
+        "stmts": [
+          {
+            "_tokenIndex": 97,
+            "node": "PrintStmt",
+            "value": {
+              "_tokenIndex": 99,
+              "decl": 0,
+              "name": "x",
+              "node": "Identifier",
+              "type": "i32"
+            }
+          }
+        ]
+      },
+      "maxID": 0,
+      "name": "show",
+      "node": "FnDecl",
+      "params": [
+        {
+          "_tokenIndex": 92,
+          "id": 0,
+          "name": "x",
+          "node": "Param",
+          "type": "i32"
+        }
+      ],
+      "returnType": null
+    }
+  ],
+  "node": "Program"
+}

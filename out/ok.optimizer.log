@@ -1,0 +1,29 @@
+Optimization report
+Input TAC: /home/seph/compiler/./out/ok.raw.tac
+Optimized TAC: /home/seph/compiler/./out/ok.tac
+Pass counts are changing pass invocations, not rewritten instruction counts.
+
+Function main:
+  Blocks: 2 -> 2
+  Instructions: 6 -> 4
+  Fixed-point rounds: 2
+  Changed passes:
+    Constant folding: 1 invocation(s)
+    Copy propagation: 1 invocation(s)
+    Dead code elimination: 1 invocation(s)
+
+Function hello:
+  Blocks: 11 -> 6
+  Instructions: 10 -> 8
+  Fixed-point rounds: 2
+  Changed passes:
+    CFG simplification: 2 invocation(s)
+    Constant folding: 1 invocation(s)
+    Copy coalescing: 1 invocation(s)
+    Copy propagation: 1 invocation(s)
+
+Function show:
+  Blocks: 2 -> 2
+  Instructions: 1 -> 1
+  Fixed-point rounds: 1
+  No optimization pass changed the function.

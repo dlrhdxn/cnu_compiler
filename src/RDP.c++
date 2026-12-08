@@ -1,6 +1,7 @@
 #include <charconv>
 #include <cstdint>
 #include <fstream>
+#include <functional>
 #include <iostream>
 #include <limits>
 #include <map>
@@ -84,57 +85,87 @@ json typeToJson(const string& Stype) {
     return Stype == "" ? json(nullptr) : json(Stype);
 }
 
+static bool parseArrayType(const string& type, string& elementType, int32_t& length) {
+    if (type.size() < 5 || type.front() != '[' || type.back() != ']') return false;
+    const size_t separator = type.rfind(';');
+    if (separator == string::npos || separator <= 1) return false;
+    elementType = type.substr(1, separator - 1);
+    if (elementType != "i32" && elementType != "bool") return false;
+
+    uint64_t parsedLength = 0;
+    const char* begin = type.data() + separator + 1;
+    const char* end = type.data() + type.size() - 1;
+    const auto parsed = from_chars(begin, end, parsedLength);
+    if (parsed.ec != errc() || parsed.ptr != end ||
+        parsedLength > static_cast<uint64_t>(numeric_limits<int32_t>::max())) {
+        return false;
+    }
+    length = static_cast<int32_t>(parsedLength);
+    return true;
+}
+
+static string arrayTypeName(const string& elementType, int32_t length) {
+    return "[" + elementType + ";" + to_string(length) + "]";
+}
+
+static json* assignmentRoot(json* target) {
+    while(target->at("node") == "ParenExpr") target = &target->at("expr");
+    if(target->at("node") == "Identifier") return target;
+    if(target->at("node") == "IndexExpr") return assignmentRoot(&target->at("array"));
+    return nullptr;
+}
+
 // Token Reader
 class Reader{
-    ifstream stream;
-    int line;
+    vector<Token> tokens;
+    size_t index = 0;
+    int consumed = 0;
     
 public:
-    explicit Reader(const string& path) : stream(path), line(0) {
+    explicit Reader(const string& path) {
+        ifstream stream(path);
         if (!stream) {
             throw runtime_error("cannot open token input: " + path);
         }
-    }
-
-    Token peek(){
-        const streampos position = stream.tellg();
-        if (position == streampos(-1)) {
-            if (stream.eof()) return {"EOF", ""};
-            throw runtime_error("cannot read token input");
-        }
 
         string text;
-        if (!getline(stream, text)) {
-            const bool atEnd = stream.eof();
-            stream.clear();
-            stream.seekg(position);
-            if (atEnd) return {"EOF", ""};
-            throw runtime_error("cannot read token input");
-        }
-        stream.clear();
-        stream.seekg(position);
-        if (!stream) {
-            throw runtime_error("cannot rewind token input");
-        }
-
-        const size_t delimiter = text.find("('");
-        if (delimiter == string::npos || text.size() < delimiter + 4 ||
-            text.compare(text.size() - 2, 2, "')") != 0) {
-            throw runtime_error("malformed token record at line " +
-                               to_string(line + 1));
-        }
-        return {text.substr(0, delimiter),
-                text.substr(delimiter + 2, text.size() - delimiter - 4)};
-    };
-    void advance(){
-        string ignored;
-        if (getline(stream, ignored)) {
+        int line = 0;
+        while (getline(stream, text)) {
             ++line;
-        } else if (!stream.eof()) {
-            throw runtime_error("cannot read token input");
+            if (!text.empty() && text.back() == '\r') text.pop_back();
+            const size_t delimiter = text.find("('");
+            if (delimiter == string::npos || text.size() < delimiter + 4 ||
+                text.compare(text.size() - 2, 2, "')") != 0) {
+                throw runtime_error("malformed token record at line " + to_string(line));
+            }
+            const size_t valueStart = delimiter + 2;
+            const size_t valueEnd = text.size() - 2;
+            if (valueEnd < valueStart) {
+                throw runtime_error("malformed token record at line " + to_string(line));
+            }
+            tokens.push_back({
+                text.substr(0, delimiter),
+                text.substr(valueStart, valueEnd - valueStart)
+            });
+        }
+        if (stream.bad()) {
+            throw runtime_error("failed while reading token input: " + path);
+        }
+        if (tokens.empty() || tokens.back().type != "EOF") {
+            throw runtime_error("token input is missing EOF");
         }
     }
-    int getnpos() const { return line + 1; }
+
+    Token peek() const {
+        return index < tokens.size() ? tokens[index] : Token{"EOF", ""};
+    }
+    void advance() {
+        if (index < tokens.size()) {
+            ++index;
+            ++consumed;
+        }
+    }
+    int getnpos() const { return consumed + 1; }
 };
 
 class RDP{
@@ -203,6 +234,15 @@ public:
         }
         else throw ParseError(cur, r.getnpos());
     }
+
+    static bool expressionStart(const Token& token){
+        static const set<string> types = {
+            "INCREMENT", "DECREMENT", "MINUS", "NOT", "ID", "INT",
+            "TRUE", "FALSE", "LPAREN", "LBRACKET"
+        };
+        return types.count(token.type) != 0;
+    }
+
     // non-terminal
 
     json program(){
@@ -331,6 +371,28 @@ public:
             rewind();
             return "bool";
         }
+        else if(cur.type == "LBRACKET"){
+            record("type");
+            term("LBRACKET");
+            const string elementType = type();
+            if(elementType != "i32" && elementType != "bool") {
+                throw ParseError(r.peek(), r.getnpos(), "array element type must be i32 or bool");
+            }
+            term("SEMI");
+            cur = r.peek();
+            uint64_t length = 0;
+            const char* begin = cur.value.data();
+            const char* end = begin + cur.value.size();
+            const auto parsed = from_chars(begin, end, length);
+            if(cur.type != "INT" || parsed.ec != errc() || parsed.ptr != end ||
+                length > static_cast<uint64_t>(numeric_limits<int32_t>::max())) {
+                throw ParseError(cur, r.getnpos(), "array length must be a non-negative i32 literal");
+            }
+            term("INT");
+            term("RBRACKET");
+            rewind();
+            return arrayTypeName(elementType, static_cast<int32_t>(length));
+        }
         else throw ParseError(cur, r.getnpos());
     }
 
@@ -349,18 +411,15 @@ public:
             //lookahead of stmt
             while(cur.type == "LET" ||
                     cur.type == "IF" ||
+                    cur.type == "FOR" ||
                     cur.type == "WHILE" ||
                     cur.type == "RETURN" ||
                     cur.type == "PRINT" ||
+                    cur.type == "BREAK" ||
+                    cur.type == "CONTINUE" ||
 
-                    //look ahead of exprStmt
-                    cur.type == "MINUS" || 
-                    cur.type == "NOT" ||
-                    cur.type == "ID" ||
-                    cur.type == "INT" ||
-                    cur.type == "TRUE" ||
-                    cur.type == "FALSE" ||
-                    cur.type == "LPAREN") 
+                    expressionStart(cur) ||
+                    cur.type == "LBRACE") 
             {node["stmts"].push_back(stmt()); cur = r.peek();}
             term("RBRACE");
 
@@ -398,6 +457,14 @@ public:
             rewind();
             return  node;
 
+        }else if(cur.type == "FOR"){
+            record("stmt");
+
+            node = forStmt();
+
+            rewind();
+            return  node;
+
         }else if(cur.type == "RETURN"){
             record("stmt");
 
@@ -406,6 +473,22 @@ public:
             rewind();
             return  node;
 
+        }else if(cur.type == "BREAK"){
+            record("stmt");
+
+            node = breakStmt();
+
+            rewind();
+            return node;
+
+        }else if(cur.type == "CONTINUE"){
+            record("stmt");
+
+            node = continueStmt();
+
+            rewind();
+            return node;
+
         }else if(cur.type == "PRINT"){
             record("stmt");
 
@@ -413,17 +496,18 @@ public:
 
             rewind();
             return  node;
-        }else if(cur.type == "MINUS" || 
-                    cur.type == "NOT" ||
-                    cur.type == "ID" ||
-                    cur.type == "INT" ||
-                    cur.type == "TRUE" ||
-                    cur.type == "FALSE" ||
-                    cur.type == "LPAREN")
+        }else if(expressionStart(cur))
         {
             record("stmt"); 
             node = exprStmt(); 
             rewind(); 
+            return node;
+        }else if(cur.type == "LBRACE"){
+            record("stmt");
+
+            node = block();
+
+            rewind();
             return node;
         }
 
@@ -484,6 +568,33 @@ public:
         }
         else throw ParseError(cur, r.getnpos());
     }
+    json forStmt(){
+        cur = r.peek();
+
+        if(cur.type == "FOR"){
+            record("forStmt");
+            json node = {
+                {"node", "ForRangeStmt"},
+                {"name", nullptr},
+                {"start", nullptr},
+                {"end", nullptr},
+                {"body", nullptr}
+            };
+            node["_tokenIndex"] = term("FOR");
+            node["name"] = r.peek().value;
+            node["_nameTokenIndex"] = term("ID");
+            term("IN");
+            node["start"] = expr();
+            term("RANGE");
+            node["end"] = expr();
+            node["body"] = block();
+
+            rewind();
+
+            return desugar(node);
+        }
+        else throw ParseError(cur, r.getnpos());
+    }
     json whileStmt(){
         cur = r.peek();
 
@@ -518,16 +629,38 @@ public:
             node["_tokenIndex"] = term("RETURN");
 
             cur = r.peek();
-            if(cur.type == "MINUS" || 
-                    cur.type == "NOT" ||
-                    cur.type == "ID" ||
-                    cur.type == "INT" ||
-                    cur.type == "TRUE" ||
-                    cur.type == "FALSE" ||
-                    cur.type == "LPAREN")
+            if(expressionStart(cur))
             {node["value"] = expr();}
             term("SEMI");
 
+            rewind();
+            return node;
+        }
+        else throw ParseError(cur, r.getnpos());
+    }
+    json breakStmt(){
+        cur = r.peek();
+        if(cur.type == "BREAK"){
+            record("breakStmt");
+            json node = {
+                {"node", "BreakStmt"},
+                {"_tokenIndex", term("BREAK")}
+            };
+            term("SEMI");
+            rewind();
+            return node;
+        }
+        else throw ParseError(cur, r.getnpos());
+    }
+    json continueStmt(){
+        cur = r.peek();
+        if(cur.type == "CONTINUE"){
+            record("continueStmt");
+            json node = {
+                {"node", "ContinueStmt"},
+                {"_tokenIndex", term("CONTINUE")}
+            };
+            term("SEMI");
             rewind();
             return node;
         }
@@ -558,13 +691,7 @@ public:
     json exprStmt(){
         cur = r.peek();
 
-        if(cur.type == "MINUS" || 
-            cur.type == "NOT" ||
-            cur.type == "ID" ||
-            cur.type == "INT" ||
-            cur.type == "TRUE" ||
-            cur.type == "FALSE" ||
-            cur.type == "LPAREN")
+        if(expressionStart(cur))
         {   
             record("exprStmt");
 
@@ -585,13 +712,7 @@ public:
     json expr(){
         cur = r.peek();
 
-        if(cur.type == "MINUS" || 
-            cur.type == "NOT" ||
-            cur.type == "ID" ||
-            cur.type == "INT" ||
-            cur.type == "TRUE" ||
-            cur.type == "FALSE" ||
-            cur.type == "LPAREN")
+        if(expressionStart(cur))
         {
             record("expr");
 
@@ -607,21 +728,32 @@ public:
     json assignExpr(){
         cur = r.peek();
 
-        if(cur.type == "MINUS" || 
-            cur.type == "NOT" ||
-            cur.type == "ID" ||
-            cur.type == "INT" ||
-            cur.type == "TRUE" ||
-            cur.type == "FALSE" ||
-            cur.type == "LPAREN")
+        if(expressionStart(cur))
         {
             record("assignExpr");
 
             json target = logicalOrExpr();
-            if(r.peek().type == "ASSIGN") {
+            cur = r.peek();
+            if(cur.type == "ASSIGN") {
                 json node = {
                     {"node", "AssignExpr"},
                     {"_tokenIndex", term("ASSIGN")},
+                    {"target", target},
+                    {"value", assignExpr()}
+                };
+                rewind();
+                return node;
+            }
+            static const set<string> compoundAssignments = {
+                "PLUS_ASSIGN", "MINUS_ASSIGN", "STAR_ASSIGN", "SLASH_ASSIGN",
+                "MOD_ASSIGN", "BIT_AND_ASSIGN", "BIT_OR_ASSIGN", "BIT_XOR_ASSIGN",
+                "SHIFT_LEFT_ASSIGN", "SHIFT_RIGHT_ASSIGN"
+            };
+            if(compoundAssignments.count(cur.type) != 0) {
+                json node = {
+                    {"node", "CompoundAssignExpr"},
+                    {"op", cur.value},
+                    {"_tokenIndex", term(cur.type)},
                     {"target", target},
                     {"value", assignExpr()}
                 };
@@ -640,13 +772,7 @@ public:
     json logicalOrExpr(){
         cur = r.peek();
 
-        if(cur.type == "MINUS" || 
-            cur.type == "NOT" ||
-            cur.type == "ID" ||
-            cur.type == "INT" ||
-            cur.type == "TRUE" ||
-            cur.type == "FALSE" ||
-            cur.type == "LPAREN")
+        if(expressionStart(cur))
         {
             record("logicalOrExpr");
 
@@ -670,24 +796,18 @@ public:
     json logicalAndExpr(){
         cur = r.peek();
 
-        if(cur.type == "MINUS" || 
-            cur.type == "NOT" ||
-            cur.type == "ID" ||
-            cur.type == "INT" ||
-            cur.type == "TRUE" ||
-            cur.type == "FALSE" ||
-            cur.type == "LPAREN")
+        if(expressionStart(cur))
         {
             record("logicalAndExpr");
 
-            json node = equalityExpr();
+            json node = bitwiseOrExpr();
             while(r.peek().type == "AND") {
                 node = {
                     {"node", "BinaryExpr"},
                     {"op", "&&"},
                     {"_tokenIndex", term("AND")},
                     {"left", node},
-                    {"right", equalityExpr()}
+                    {"right", bitwiseOrExpr()}
                 };
             }
 
@@ -696,20 +816,81 @@ public:
         }
         else throw ParseError(cur, r.getnpos());
     }
+
+    json bitwiseOrExpr(){
+        cur = r.peek();
+
+        if(expressionStart(cur))
+        {
+            record("bitwiseOrExpr");
+            json node = bitwiseXorExpr();
+            while(r.peek().type == "BIT_OR") {
+                node = {
+                    {"node", "BinaryExpr"},
+                    {"op", "|"},
+                    {"_tokenIndex", term("BIT_OR")},
+                    {"left", node},
+                    {"right", bitwiseXorExpr()}
+                };
+            }
+            rewind();
+            return node;
+        }
+        else throw ParseError(cur, r.getnpos());
+    }
+
+    json bitwiseXorExpr(){
+        cur = r.peek();
+
+        if(expressionStart(cur))
+        {
+            record("bitwiseXorExpr");
+            json node = bitwiseAndExpr();
+            while(r.peek().type == "BIT_XOR") {
+                node = {
+                    {"node", "BinaryExpr"},
+                    {"op", "^"},
+                    {"_tokenIndex", term("BIT_XOR")},
+                    {"left", node},
+                    {"right", bitwiseAndExpr()}
+                };
+            }
+            rewind();
+            return node;
+        }
+        else throw ParseError(cur, r.getnpos());
+    }
+
+    json bitwiseAndExpr(){
+        cur = r.peek();
+
+        if(expressionStart(cur))
+        {
+            record("bitwiseAndExpr");
+            json node = equalityExpr();
+            while(r.peek().type == "BIT_AND") {
+                node = {
+                    {"node", "BinaryExpr"},
+                    {"op", "&"},
+                    {"_tokenIndex", term("BIT_AND")},
+                    {"left", node},
+                    {"right", equalityExpr()}
+                };
+            }
+            rewind();
+            return node;
+        }
+        else throw ParseError(cur, r.getnpos());
+    }
+
     json equalityExpr(){
         cur = r.peek();
 
-        if(cur.type == "MINUS" || 
-            cur.type == "NOT" ||
-            cur.type == "ID" ||
-            cur.type == "INT" ||
-            cur.type == "TRUE" ||
-            cur.type == "FALSE" ||
-            cur.type == "LPAREN")
+        if(expressionStart(cur))
         {
             record("equalityExpr");
 
-            json node = additiveExpr();
+            json node = shiftExpr();
             cur = r.peek();
             while(cur.type == "EQ" || 
                 cur.type == "NEQ" ||
@@ -723,7 +904,7 @@ public:
                     {"op", cur.value},
                     {"_tokenIndex", term(cur.type)},
                     {"left", node},
-                    {"right", additiveExpr()}
+                    {"right", shiftExpr()}
                 };
                 cur = r.peek();
             }
@@ -733,16 +914,35 @@ public:
         }
         else throw ParseError(cur, r.getnpos());
     }
+
+    json shiftExpr(){
+        cur = r.peek();
+
+        if(expressionStart(cur))
+        {
+            record("shiftExpr");
+            json node = additiveExpr();
+            cur = r.peek();
+            while(cur.type == "SHIFT_LEFT" || cur.type == "SHIFT_RIGHT") {
+                node = {
+                    {"node", "BinaryExpr"},
+                    {"op", cur.value},
+                    {"_tokenIndex", term(cur.type)},
+                    {"left", node},
+                    {"right", additiveExpr()}
+                };
+                cur = r.peek();
+            }
+            rewind();
+            return node;
+        }
+        else throw ParseError(cur, r.getnpos());
+    }
+
     json additiveExpr(){
         cur = r.peek();
 
-        if(cur.type == "MINUS" || 
-            cur.type == "NOT" ||
-            cur.type == "ID" ||
-            cur.type == "INT" ||
-            cur.type == "TRUE" ||
-            cur.type == "FALSE" ||
-            cur.type == "LPAREN")
+        if(expressionStart(cur))
         {
             record("additiveExpr");
 
@@ -768,19 +968,13 @@ public:
     json multiplicativeExpr(){
         cur = r.peek();
 
-        if(cur.type == "MINUS" || 
-            cur.type == "NOT" ||
-            cur.type == "ID" ||
-            cur.type == "INT" ||
-            cur.type == "TRUE" ||
-            cur.type == "FALSE" ||
-            cur.type == "LPAREN")
+        if(expressionStart(cur))
         {
             record("multiplicativeExpr");
 
             json node = unaryExpr();
             cur = r.peek();
-            while(cur.type == "STAR" || cur.type == "SLASH")
+            while(cur.type == "STAR" || cur.type == "SLASH" || cur.type == "MOD")
             {
                 node = {
                     {"node", "BinaryExpr"},
@@ -801,28 +995,41 @@ public:
     json unaryExpr(){
         cur = r.peek();
 
-        if(cur.type == "MINUS"){
+        if(cur.type == "INCREMENT" || cur.type == "DECREMENT"){
+            record("unaryExpr");
+            const string op = cur.value;
+            const int tokenIndex = term(cur.type);
+            json node = {
+                {"node", "IncDecExpr"},
+                {"op", op},
+                {"prefix", true},
+                {"_tokenIndex", tokenIndex},
+                {"target", unaryExpr()}
+            };
+            rewind();
+            return node;
+        }else if(cur.type == "MINUS"){
             record("unaryExpr");
 
             const int minusTokenIndex = term("MINUS");
             cur = r.peek();
             if (cur.type == "INT") {
-                string magnitude = cur.value;
-                const size_t firstNonZero = magnitude.find_first_not_of('0');
-                magnitude = firstNonZero == string::npos
-                    ? "0"
-                    : magnitude.substr(firstNonZero);
-                if (magnitude == "2147483648") {
-                    const int literalTokenIndex = term("INT");
+                uint64_t magnitude = 0;
+                const char* begin = cur.value.data();
+                const char* end = begin + cur.value.size();
+                const auto parsed = from_chars(begin, end, magnitude);
+                if (parsed.ec == errc() && parsed.ptr == end &&
+                    magnitude == static_cast<uint64_t>(numeric_limits<int32_t>::max()) + 1) {
                     json node = {
                         {"node", "IntLiteral"},
                         {"value", numeric_limits<int32_t>::min()},
-                        {"_tokenIndex", literalTokenIndex}
+                        {"_tokenIndex", term("INT")}
                     };
                     rewind();
                     return node;
                 }
             }
+
             json node = {
                 {"node", "UnaryExpr"},
                 {"op", "-"},
@@ -849,11 +1056,56 @@ public:
                 cur.type == "INT" ||
                 cur.type == "TRUE" ||
                 cur.type == "FALSE" ||
-                cur.type == "LPAREN")
+                cur.type == "LPAREN" ||
+                cur.type == "LBRACKET")
         {
             record("unaryExpr");
 
             json node = primaryExpr();
+            cur = r.peek();
+            while(true) {
+                if(cur.type == "LBRACKET") {
+                    const int bracketTokenIndex = term("LBRACKET");
+                    json index = expr();
+                    term("RBRACKET");
+                    node = {
+                        {"node", "IndexExpr"},
+                        {"_tokenIndex", bracketTokenIndex},
+                        {"array", node},
+                        {"index", index}
+                    };
+                    cur = r.peek();
+                    continue;
+                }
+                if(cur.type == "DOT") {
+                    const int dotTokenIndex = term("DOT");
+                    cur = r.peek();
+                    if(cur.type != "ID" || cur.value != "len") {
+                        throw ParseError(cur, r.getnpos(), "only array .len() is supported");
+                    }
+                    term("ID");
+                    term("LPAREN");
+                    term("RPAREN");
+                    node = {
+                        {"node", "ArrayLenExpr"},
+                        {"_tokenIndex", dotTokenIndex},
+                        {"array", node}
+                    };
+                    cur = r.peek();
+                    continue;
+                }
+                if(cur.type != "INCREMENT" && cur.type != "DECREMENT") break;
+                const string op = cur.value;
+                const int tokenIndex = term(cur.type);
+                node = {
+                    {"node", "IncDecExpr"},
+                    {"op", op},
+                    {"prefix", false},
+                    {"_tokenIndex", tokenIndex},
+                    {"target", node}
+                };
+                cur = r.peek();
+            }
 
             rewind();
             return node;
@@ -879,13 +1131,7 @@ public:
                 };
                 term("LPAREN");
                 cur = r.peek();
-                if(cur.type == "MINUS" || 
-                    cur.type == "NOT" ||
-                    cur.type == "ID" ||
-                    cur.type == "INT" ||
-                    cur.type == "TRUE" ||
-                    cur.type == "FALSE" ||
-                    cur.type == "LPAREN")
+                if(expressionStart(cur))
                 {
                     node["args"] = args();
                 }
@@ -913,6 +1159,7 @@ public:
                 throw ParseError(cur, r.getnpos(),
                                  "integer literal is outside the i32 range");
             }
+
             json node = {
                 {"node", "IntLiteral"},
                 {"value", value},
@@ -955,19 +1202,62 @@ public:
 
             rewind();
             return node;
+        }else if(cur.type == "LBRACKET"){
+            record("primaryExpr");
+            const int tokenIndex = term("LBRACKET");
+            json node;
+            cur = r.peek();
+            if(cur.type == "RBRACKET") {
+                node = {
+                    {"node", "ArrayLiteral"},
+                    {"elements", json::array()},
+                    {"_tokenIndex", tokenIndex}
+                };
+            } else {
+                json first = expr();
+                if(r.peek().type == "SEMI") {
+                    term("SEMI");
+                    cur = r.peek();
+                    uint64_t length = 0;
+                    const char* begin = cur.value.data();
+                    const char* end = begin + cur.value.size();
+                    const auto parsed = from_chars(begin, end, length);
+                    if(cur.type != "INT" || parsed.ec != errc() || parsed.ptr != end ||
+                        length > static_cast<uint64_t>(numeric_limits<int32_t>::max())) {
+                        throw ParseError(cur, r.getnpos(),
+                                         "array repeat count must be a non-negative i32 literal");
+                    }
+                    term("INT");
+                    node = {
+                        {"node", "ArrayRepeatExpr"},
+                        {"value", first},
+                        {"length", static_cast<int32_t>(length)},
+                        {"_tokenIndex", tokenIndex}
+                    };
+                } else {
+                    json elements = json::array({first});
+                    while(r.peek().type == "COMMA") {
+                        term("COMMA");
+                        if(r.peek().type == "RBRACKET") break;
+                        elements.push_back(expr());
+                    }
+                    node = {
+                        {"node", "ArrayLiteral"},
+                        {"elements", elements},
+                        {"_tokenIndex", tokenIndex}
+                    };
+                }
+            }
+            term("RBRACKET");
+            rewind();
+            return node;
         }
         else throw ParseError(cur, r.getnpos());
     }
     json args(){
         cur = r.peek();
 
-        if(cur.type == "MINUS" || 
-            cur.type == "NOT" ||
-            cur.type == "ID" ||
-            cur.type == "INT" ||
-            cur.type == "TRUE" ||
-            cur.type == "FALSE" ||
-            cur.type == "LPAREN")
+        if(expressionStart(cur))
         {
             record("args");
 
@@ -982,6 +1272,49 @@ public:
             return nodes;
         }
         else throw ParseError(cur, r.getnpos());
+
+    }
+
+    int forCount = 0;   // RDP 멤버
+
+    json desugar(const json& f){
+        if(f.at("node") == "ForRangeStmt"){
+            int forTok  = f.at("_tokenIndex");
+            int nameTok = f.at("_nameTokenIndex");
+            string name = f.at("name");
+            string n    = to_string(forCount++);
+            string it   = "$it" + n;
+            string end  = "$end" + n;
+    
+            auto ident = [&](const string& id){
+                return json{{"node","Identifier"}, {"name",id}, {"_tokenIndex",nameTok}};
+            };
+            auto var = [&](const string& id, bool mut, const json& init){
+                return json{{"node","VarDecl"}, {"name",id}, {"mutable",mut}, {"type",nullptr},
+                            {"init",init}, {"_tokenIndex",forTok}, {"_nameTokenIndex",nameTok}};
+            };
+            auto binary = [&](const string& op, const json& lhs, const json& rhs){
+                return json{{"node","BinaryExpr"}, {"op",op}, {"left",lhs}, {"right",rhs},
+                            {"_tokenIndex",forTok}};
+            };
+    
+            json one = {{"node","IntLiteral"}, {"value",1}, {"_tokenIndex",forTok}};
+            json assign = {{"node","AssignExpr"}, {"target",ident(it)},
+                        {"value",binary("+", ident(it), one)}, {"_tokenIndex",forTok}};
+            json step = {{"node","ExprStmt"}, {"expr",assign}, {"_tokenIndex",forTok}};
+    
+            json body = {{"node","Block"}, {"stmts", json::array({
+                var(name, false, ident(it)), f.at("body"), step
+            })}};
+            json loop = {{"node","WhileStmt"}, {"cond",binary("<", ident(it), ident(end))},
+                        {"body",body}, {"_continueBefore",2}, {"_tokenIndex",forTok}};
+    
+            return {{"node","Block"}, {"stmts", json::array({
+                var(it, true, f.at("start")), var(end, false, f.at("end")), loop
+            })}};
+        }
+        // if(f.at[""])
+        else throw ParseError({"UNREACHABLE","while Desugar"}, f.at("_tokenIndex"));
 
     }
 
@@ -1002,18 +1335,19 @@ public:
     };
     struct Scope {
         map<string, Variable> variables;
-        int idMark;  
     };
 
 private:
     vector<Scope> scopes;
+    int nextVariableID = 0;
 
 public:
     map<string, Function> functions;
 
-    SymbolTable(){scopes.push_back(Scope{{},0});}
+    SymbolTable(){scopes.push_back(Scope{});}
+    void resetVariableIDs() { nextVariableID = 0; }
     void pushScope(){
-        scopes.push_back(Scope{{},scopes.back().idMark});
+        scopes.push_back(Scope{});
     }
     void popScope(){
         if(scopes.empty()) throw logic_error("cannot pop an empty symbol scope");
@@ -1022,10 +1356,11 @@ public:
 
     //Variable, Argument
     pair<int,bool> insertVar(const string& name, const string& type, bool isMutable){
-        int &id = scopes.back().idMark;
-        bool res = scopes.back().variables.emplace(name, Variable{type, isMutable, id}).second;
-        if(res) return {id++, res};
-        else return {id,res};
+        const int id = nextVariableID;
+        const bool inserted = scopes.back().variables.emplace(
+            name, Variable{type, isMutable, id}).second;
+        if (inserted) ++nextVariableID;
+        return {id, inserted};
     }
     //Global Function 
 
@@ -1042,23 +1377,20 @@ public:
         return nullptr;
     }
 
-    int getlastID(){
-        return scopes.back().idMark - 1;
+    int getLastID() const {
+        return nextVariableID - 1;
     }
 };
 
 class semanticAnalyzer{
-    struct ObservedReturn {
-        int tokenIndex;
-        string type;
-        bool hasValue;
-    };
-
     json& ast;
     SymbolTable st;
     stringstream log; // only record declare & use
     int d = 0;
-    vector<ObservedReturn> observedReturns;
+    int loopDepth = 0;
+    string activeFunctionName;
+    string* activeExpectedReturnType = nullptr;
+    vector<string> returnTypes;
 
 
     [[noreturn]] void fail(int tokenIndex, const string& code) const{
@@ -1067,6 +1399,21 @@ class semanticAnalyzer{
 
     [[noreturn]] void fail(const json& node, const string& code) const{
         fail(node.value("_tokenIndex", -1), code);
+    }
+
+    static void collectCalls(const json& node, set<string>& calls) {
+        if (node.is_object()) {
+            if (node.value("node", string()) == "CallExpr") {
+                calls.insert(node.at("name").get<string>());
+            }
+            for (const auto& [key, child] : node.items()) {
+                collectCalls(child, calls);
+            }
+        } else if (node.is_array()) {
+            for (const json& child : node) {
+                collectCalls(child, calls);
+            }
+        }
     }
 
     void recdepth(){
@@ -1099,8 +1446,7 @@ class semanticAnalyzer{
         }
     }
     void declareParameter(json& param){
-        param["id"] = registerVariable(
-            param["name"], param["type"], false, param["_tokenIndex"], "(param)");
+        param["id"] = registerVariable(param["name"],param["type"],true,param["_tokenIndex"],"(param)");
     }
 
     //Node : FnDecl
@@ -1155,9 +1501,14 @@ class semanticAnalyzer{
 
     void analyzeFunction(json& function){
         const string& name =  function["name"];
+        activeFunctionName = name;
         log << "fn " << name << '\n';
         string& expectedReturnType = st.functions[name].returnType;
-        observedReturns.clear();
+        const bool hasDeclaredReturnType = !function["returnType"].is_null();
+        st.resetVariableIDs();
+        returnTypes.clear();
+        loopDepth = 0;
+        activeExpectedReturnType = hasDeclaredReturnType ? &expectedReturnType : nullptr;
         st.pushScope();
         ++d;
         for(json& param : function["params"]){
@@ -1165,42 +1516,26 @@ class semanticAnalyzer{
         }
         st.pushScope();
         string returnType = analyzeBlock(function["body"],false);
-        function["maxID"] = st.getlastID();
+        function["maxID"] = st.getLastID();
         st.popScope();
         st.popScope();
 
-        if (expectedReturnType.empty()) {
-            if (returnType.empty()) {
-                for (const auto& observed : observedReturns) {
-                    if (observed.hasValue) {
-                        fail(observed.tokenIndex,
-                             "cannot infer return type for this return; add an explicit return type");
-                    }
+        if (hasDeclaredReturnType) {
+            if (returnType == "") fail(function, "MISSING_RETURN");
+            if (returnType != expectedReturnType) {
+                fail(function, "TYPE_MISMATCH return type");
+            }
+        } else if (!returnTypes.empty()) {
+            expectedReturnType = returnTypes.front();
+            for (const string& returnedType : returnTypes) {
+                if (returnedType != expectedReturnType) {
+                    fail(function, "TYPE_MISMATCH return type");
                 }
-            } else {
-                expectedReturnType = returnType;
-                function["returnType"] = returnType;
-            }
-        } else if (returnType.empty()) {
-            fail(function, "MISSING_RETURN");
-        } else if (returnType != expectedReturnType) {
-            fail(function, "TYPE_MISMATCH");
-        }
-
-        for (const auto& observed : observedReturns) {
-            if (observed.hasValue != !expectedReturnType.empty() ||
-                observed.type != expectedReturnType) {
-                fail(observed.tokenIndex, "TYPE_MISMATCH return type");
             }
         }
-        if (name == "main") {
-            if (!function.at("params").empty()) {
-                fail(function, "main must have no parameters");
-            }
-            if (!expectedReturnType.empty()) {
-                fail(function, "main must not return a value");
-            }
-        }
+        function["returnType"] = typeToJson(expectedReturnType);
+        activeExpectedReturnType = nullptr;
+        activeFunctionName.clear();
         --d;
 
     }
@@ -1216,7 +1551,10 @@ class semanticAnalyzer{
         string t;
         for(json& statement : block["stmts"]){
             t = analyzeStatement(statement);
-            if(statementReturns == "") statementReturns = t;
+            if(statementReturns != "" && statementReturns != t) {
+                fail(statement, "TYPE_MISMATCH return type");
+            }
+            statementReturns = t;
         }
         if(createScope) {
             st.popScope();
@@ -1228,14 +1566,19 @@ class semanticAnalyzer{
     string analyzeStatement(json& statement){
         string kind = statement["node"];
         if(kind == "VarDecl"){
-            const string& initType = analyzeExpression(statement["init"]);
             const string declaredType = typeFromJson(statement["type"]);
-            if (initType.empty() ||
-                (!declaredType.empty() && declaredType != initType)) {
+            const string initType = analyzeExpression(statement["init"], declaredType);
+            if (initType == "") fail(statement, "TYPE_MISMATCH");
+            if (!declaredType.empty() && declaredType != initType) {
                 fail(statement, "TYPE_MISMATCH variable initializer");
             }
-            statement["type"] = initType;
-            declareLocal(statement,initType);
+            const string variableType = declaredType.empty() ? initType : declaredType;
+            string elementType;
+            int32_t arrayLength = 0;
+            if (declaredType.empty() && parseArrayType(variableType, elementType, arrayLength)) {
+                statement["type"] = variableType;
+            }
+            declareLocal(statement, variableType);
             return "";
         }
         if(kind == "IfStmt"){
@@ -1253,31 +1596,42 @@ class semanticAnalyzer{
                 elseReturns = analyzeStatement(el);
             }
             if(thenReturns == "" || elseReturns == "") return ""; //it may no return
-            if(thenReturns != elseReturns) fail(statement, "TYPE_MISMATCH if/else then expect:" + thenReturns + " else expect: " + elseReturns);
+            if(thenReturns != elseReturns) fail(statement, "TYPE_MISMATCH return type");
             return thenReturns;
         }
             
         if(kind == "WhileStmt"){
             if(analyzeExpression(statement["cond"]) != "bool") fail(statement, "TYPE_MISMATCH");
+            ++loopDepth;
             string bodyReturns = analyzeBlock(statement["body"], true);
+            --loopDepth;
             return ""; // it may no return
+        }
+        if(kind == "BreakStmt" || kind == "ContinueStmt"){
+            if(loopDepth == 0) {
+                fail(statement, kind == "BreakStmt" ? "BREAK_OUTSIDE_LOOP" : "CONTINUE_OUTSIDE_LOOP");
+            }
+            return "";
         }
         if(kind == "ReturnStmt"){
             json& value = statement["value"];
-            const string returnType = value.is_null()
-                ? ""
-                : analyzeExpression(value);
-            observedReturns.push_back({
-                statement.value("_tokenIndex", -1),
-                returnType,
-                !value.is_null()
-            });
+            string returnType;
+            if (!value.is_null()) {
+                const string expectedType = activeExpectedReturnType == nullptr
+                    ? "" : *activeExpectedReturnType;
+                returnType = analyzeExpression(value, expectedType);
+                if (returnType.empty()) fail(statement, "TYPE_MISMATCH return type");
+            }
+            if (activeExpectedReturnType != nullptr &&
+                returnType != *activeExpectedReturnType) {
+                fail(statement, "TYPE_MISMATCH return type");
+            }
+            returnTypes.push_back(returnType);
             return returnType;
         }
         if(kind == "PrintStmt"){
-            const string valueType = analyzeExpression(statement.at("value"));
-            if (valueType != "i32" && valueType != "bool") {
-                fail(statement, "TYPE_MISMATCH print expression");
+            if (analyzeExpression(statement.at("value")) == "") {
+                fail(statement.at("value"), "TYPE_MISMATCH print expression");
             }
             return "";
         }
@@ -1285,10 +1639,14 @@ class semanticAnalyzer{
             analyzeExpression(statement.at("expr"));
             return "";
         }
+        if(kind == "Block"){
+            analyzeBlock(statement,true);
+            return "";
+        }
         fail(statement, "[UNREACHABLE] Not stmt kind of "+kind);
     }
 
-    string analyzeExpression(json& expression){
+    string analyzeExpression(json& expression, const string& expectedType = ""){
         string kind = expression["node"];
         if(kind == "IntLiteral") {return expression["type"] = "i32";}
         if(kind == "BoolLiteral") {return expression["type"] = "bool";}
@@ -1300,7 +1658,78 @@ class semanticAnalyzer{
             log << "use " << name << " (token " << expression["_tokenIndex"] << ") -> #" << var.id << '\n';
             return expression["type"] = var.type; // Var 은 선언=초기화 -> type 이 항상 존재
         }
-        if(kind == "ParenExpr") {return expression["type"] = analyzeExpression(expression["expr"]);}
+        if(kind == "ParenExpr") {
+            return expression["type"] = analyzeExpression(expression["expr"], expectedType);
+        }
+        if(kind == "ArrayLiteral"){
+            json& elements = expression["elements"];
+            string expectedElementType;
+            int32_t expectedLength = 0;
+            const bool hasExpectedArray =
+                parseArrayType(expectedType, expectedElementType, expectedLength);
+            if(!expectedType.empty() && !hasExpectedArray) {
+                fail(expression, "TYPE_MISMATCH array initializer");
+            }
+            if(elements.empty()) {
+                if(!hasExpectedArray) fail(expression, "cannot infer empty array type");
+                return expression["type"] = expectedType;
+            }
+
+            string elementType;
+            for(json& element : elements) {
+                const string currentType = analyzeExpression(
+                    element, hasExpectedArray ? expectedElementType : "");
+                if(currentType.empty()) fail(element, "TYPE_MISMATCH array element");
+                if(elementType.empty()) elementType = currentType;
+                else if(elementType != currentType) fail(element, "TYPE_MISMATCH array element");
+            }
+            if(hasExpectedArray &&
+                (expectedElementType != elementType ||
+                 expectedLength != static_cast<int32_t>(elements.size()))) {
+                fail(expression, "TYPE_MISMATCH array length or element type");
+            }
+            return expression["type"] =
+                arrayTypeName(elementType, static_cast<int32_t>(elements.size()));
+        }
+        if(kind == "ArrayRepeatExpr"){
+            string expectedElementType;
+            int32_t expectedLength = 0;
+            const bool hasExpectedArray =
+                parseArrayType(expectedType, expectedElementType, expectedLength);
+            if(!expectedType.empty() && !hasExpectedArray) {
+                fail(expression, "TYPE_MISMATCH array initializer");
+            }
+            const string elementType = analyzeExpression(
+                expression["value"], hasExpectedArray ? expectedElementType : "");
+            if(elementType.empty()) fail(expression, "TYPE_MISMATCH array element");
+            const int32_t length = expression.at("length").get<int32_t>();
+            if(hasExpectedArray &&
+                (expectedElementType != elementType || expectedLength != length)) {
+                fail(expression, "TYPE_MISMATCH array length or element type");
+            }
+            return expression["type"] = arrayTypeName(elementType, length);
+        }
+        if(kind == "IndexExpr"){
+            const string arrayType = analyzeExpression(expression["array"]);
+            if(analyzeExpression(expression["index"]) != "i32") {
+                fail(expression, "TYPE_MISMATCH array index");
+            }
+            string elementType;
+            int32_t length = 0;
+            if(!parseArrayType(arrayType, elementType, length)) {
+                fail(expression, "TYPE_MISMATCH indexing a non-array");
+            }
+            return expression["type"] = elementType;
+        }
+        if(kind == "ArrayLenExpr"){
+            const string arrayType = analyzeExpression(expression["array"]);
+            string elementType;
+            int32_t length = 0;
+            if(!parseArrayType(arrayType, elementType, length)) {
+                fail(expression, "TYPE_MISMATCH .len() on a non-array");
+            }
+            return expression["type"] = "i32";
+        }
         if(kind == "CallExpr"){
             const string name = expression["name"];
             auto function = st.functions.find(name);
@@ -1310,17 +1739,21 @@ class semanticAnalyzer{
             } 
 
             json& arguments = expression["args"];
-            const size_t cnt = arguments.size();
-            const size_t expectedcnt = function->second.parameterTypes.size();
+            int cnt = arguments.size();
+            int expectedcnt = function->second.parameterTypes.size();
 
             if(cnt > expectedcnt) fail(expression, "too many args");
             else if(cnt < expectedcnt) fail(expression, "few args");
             
             for (size_t i = 0; i < cnt; ++i){
-                if(function->second.parameterTypes[i] != analyzeExpression(arguments[i])) 
+                if(function->second.parameterTypes[i] !=
+                    analyzeExpression(arguments[i], function->second.parameterTypes[i]))
                     fail(expression, "TYPE_MISMATCH");
             }
             const string& rettyp = function->second.returnType;
+            if (rettyp.empty() && name == activeFunctionName) {
+                fail(expression, "recursive return type cannot be inferred; add an explicit return type");
+            }
             expression["type"] = typeToJson(rettyp); // may no return
             return rettyp;
         }
@@ -1354,7 +1787,11 @@ class semanticAnalyzer{
             if(leftType == "" || rightType == ""){
                 fail(expression, "TYPE_MISMATCH");
             }
-            if(op == "+" || op ==  "-" || op == "*" || op == "/"){
+            if(op == "+" || op ==  "-" || op == "*" || op == "/" || op == "%"){
+                if(leftType != "i32" || rightType != "i32") fail(expression, "TYPE_MISMATCH");
+                return expression["type"] = "i32";
+            }
+            if(op == "&" || op == "|" || op == "^" || op == "<<" || op == ">>"){
                 if(leftType != "i32" || rightType != "i32") fail(expression, "TYPE_MISMATCH");
                 return expression["type"] = "i32";
             }
@@ -1372,76 +1809,49 @@ class semanticAnalyzer{
             }
         }
         if(kind == "AssignExpr"){
-            analyzeExpression(expression["target"]);
-            json* tar = &expression["target"];
-            while(tar->at("node") == "ParenExpr") tar = &tar->at("expr");
-            if(tar->at("node") != "Identifier") fail(*tar, "INVALID_ASSIGN");
+            const string targetType = analyzeExpression(expression["target"]);
+            json* target = assignmentRoot(&expression["target"]);
+            if(target == nullptr) fail(expression["target"], "INVALID_ASSIGN");
+            const SymbolTable::Variable& variable = lookupVariable(
+                target->at("name"), target->at("_tokenIndex"));
+            if(!variable.isMutable) {
+                fail(*target, "IMMUTABLE_ASSIGN " + target->at("name").get<string>());
+            }
 
-            const json& target = *tar;
-            const SymbolTable::Variable& variable = lookupVariable(target["name"], target["_tokenIndex"]);
-            if(!variable.isMutable) fail(target, "IMMUTABLE_ASSIGN " + target["name"].get<string>());
+            const string valueType = analyzeExpression(expression.at("value"), targetType);
+            if(valueType == "" || valueType != targetType) fail(expression, "TYPE_MISMATCH");
+            return expression["type"] = targetType;
+        }
+        if(kind == "CompoundAssignExpr"){
+            const string targetType = analyzeExpression(expression["target"]);
+            json* target = assignmentRoot(&expression["target"]);
+            if(target == nullptr) fail(expression["target"], "INVALID_ASSIGN");
 
-            string valueType = analyzeExpression(expression.at("value"));
-            if(valueType == "" || valueType != variable.type) fail(expression, "TYPE_MISMATCH");
-            return expression["type"] = variable.type;
+            const SymbolTable::Variable& variable =
+                lookupVariable(target->at("name"), target->at("_tokenIndex"));
+            if(!variable.isMutable) {
+                fail(*target, "IMMUTABLE_ASSIGN " + target->at("name").get<string>());
+            }
+            const string valueType = analyzeExpression(expression["value"], "i32");
+            if(targetType != "i32" || valueType != "i32") {
+                fail(expression, "TYPE_MISMATCH");
+            }
+            return expression["type"] = "i32";
+        }
+        if(kind == "IncDecExpr"){
+            const string targetType = analyzeExpression(expression["target"]);
+            json* target = assignmentRoot(&expression["target"]);
+            if(target == nullptr) fail(expression["target"], "INVALID_ASSIGN");
+
+            const SymbolTable::Variable& variable =
+                lookupVariable(target->at("name"), target->at("_tokenIndex"));
+            if(!variable.isMutable) {
+                fail(*target, "IMMUTABLE_ASSIGN " + target->at("name").get<string>());
+            }
+            if(targetType != "i32") fail(expression, "TYPE_MISMATCH");
+            return expression["type"] = "i32";
         }
         fail(expression, "[UNREACHABLE] Not expr kind of " + kind);
-    }
-
-    static void collectTypeDependencies(const json& node, set<string>& names) {
-        if (node.is_object()) {
-            if (node.value("node", string()) == "ExprStmt") {
-                const json* expression = &node.at("expr");
-                while (expression->value("node", string()) == "ParenExpr") {
-                    expression = &expression->at("expr");
-                }
-                if (expression->value("node", string()) == "CallExpr") {
-                    for (const json& argument : expression->at("args")) {
-                        collectTypeDependencies(argument, names);
-                    }
-                    return;
-                }
-            }
-            if (node.value("node", string()) == "CallExpr") {
-                names.insert(node.at("name").get<string>());
-            }
-            for (const auto& item : node.items()) {
-                collectTypeDependencies(item.value(), names);
-            }
-        } else if (node.is_array()) {
-            for (const json& child : node) {
-                collectTypeDependencies(child, names);
-            }
-        }
-    }
-
-    void analyzeInDependencyOrder(
-        json& function,
-        const map<string, json*>& functions,
-        map<string, int>& visitState
-    ) {
-        const string name = function.at("name").get<string>();
-        int& state = visitState[name];
-        if (state == 2) return;
-        if (state == 1) {
-            fail(function,
-                 "cannot infer recursive return type; add an explicit return type");
-        }
-        state = 1;
-
-        set<string> calledFunctions;
-        collectTypeDependencies(function.at("body"), calledFunctions);
-        for (const string& calledName : calledFunctions) {
-            const auto callee = functions.find(calledName);
-            if (callee == functions.end() ||
-                !callee->second->at("returnType").is_null()) {
-                continue;
-            }
-            analyzeInDependencyOrder(*callee->second, functions, visitState);
-        }
-
-        analyzeFunction(function);
-        state = 2;
     }
 
 public:
@@ -1453,13 +1863,31 @@ public:
 
     void Program(){
         registerFunctions();
-        map<string, json*> functions;
-        for(json& function : ast["functions"]){
-            functions.emplace(function.at("name").get<string>(), &function);
+        map<string, json*> declarations;
+        for (json& function : ast["functions"]) {
+            declarations.emplace(function.at("name").get<string>(), &function);
         }
-        map<string, int> visitState;
-        for(json& function : ast["functions"]){
-            analyzeInDependencyOrder(function, functions, visitState);
+
+        set<string> visiting, analyzed;
+        function<void(json&)> analyzeInDependencyOrder = [&](json& function) {
+            const string name = function.at("name").get<string>();
+            if (analyzed.count(name) != 0 || !visiting.insert(name).second) return;
+
+            set<string> calls;
+            collectCalls(function.at("body"), calls);
+            for (const string& callee : calls) {
+                const auto declaration = declarations.find(callee);
+                if (declaration != declarations.end()) {
+                    analyzeInDependencyOrder(*declaration->second);
+                }
+            }
+
+            visiting.erase(name);
+            analyzeFunction(function);
+            analyzed.insert(name);
+        };
+        for (json& function : ast["functions"]) {
+            analyzeInDependencyOrder(function);
         }
     }
     string getlog(){
@@ -1486,18 +1914,18 @@ void removeTokenInfo(json& value) {
 int main(int argc, char* argv[]){
 
     if(argc != 4){
-        cerr << "Usage: " << argv[0] << " <tokenfile> <logfile> <jsonfile>\n";
+        cerr << "Usage: " << argv[0] << " tokenfile logfile jsonfile\n";
         return 1;
     }
 
     ofstream logf(argv[2]);
     if (!logf) {
-        cerr << "[Parser] cannot open log file: " << argv[2] << '\n';
+        cerr << "cannot open log file: " << argv[2] << '\n';
         return 1;
     }
-
     unique_ptr<RDP> rdp;
     unique_ptr<semanticAnalyzer> analyzer;
+    ofstream astf;
     try{
         rdp = make_unique<RDP>(argv[1]);
         rdp->parse();
@@ -1511,14 +1939,15 @@ int main(int argc, char* argv[]){
         logf << analyzer->getlog();
         logf << "OK\n";
 
-        ofstream astf(argv[3], ios::out | ios::trunc);
+        // removeTokenInfo(ast);
+        astf.open(argv[3], ios::out | ios::trunc);
         if (!astf) {
             throw runtime_error("cannot open AST output: " + string(argv[3]));
         }
         astf << ast.dump(2) << '\n';
+        astf.flush();
         if (!astf) {
-            throw runtime_error("failed to write AST output: " +
-                                string(argv[3]));
+            throw runtime_error("failed while writing AST output: " + string(argv[3]));
         }
 
     }catch(ParseError& e){
@@ -1527,6 +1956,7 @@ int main(int argc, char* argv[]){
         cerr << "[Parse] " << e << '\n';
         return 1;
     }catch(SemanticError& e){
+        // astf << rdp.getast().dump(2);
         if (analyzer) logf << analyzer->getlog();
         logf << e << '\n';
         cerr << "[Semantic Analyze] " << e << '\n';
@@ -1534,7 +1964,7 @@ int main(int argc, char* argv[]){
     }catch(exception& e){
         if (analyzer) logf << analyzer->getlog();
         logf << e.what() << '\n';
-        cerr << "[Parser] " << e.what() << '\n';
+        cerr << "[ERROR while AST gen] " << e.what() << '\n';
         return 1;
     }
     return 0;

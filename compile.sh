@@ -3,10 +3,12 @@
 cd "$(dirname "$0")"
 set -euo pipefail
 
-g++ -std=c++17 "src/lexer.c++" -o "bin/lexer"
-g++ -std=c++17 "src/RDP.c++" -o "bin/parser"
-g++ -std=c++17 "src/ast_optimizer.c++" -o "bin/ast_optimizer"
-g++ -std=c++17 "src/tacgen.c++" -o "bin/tacgen"
-g++ -std=c++17 "src/optimizer.c++" -o "bin/optimizer"
-g++ -std=c++17 "src/JAgen.c++" -o "bin/jagen"
+bin_dir=${BIN_DIR:-bin}
+mkdir -p "$bin_dir"
+
+g++ -std=c++17 "src/lexer.c++" -o "$bin_dir/lexer"
+g++ -std=c++17 "src/RDP.c++" -o "$bin_dir/parser"
+g++ -std=c++17 "src/tacgen.c++" -o "$bin_dir/tacgen"
+g++ -std=c++17 "src/optimizer.c++" -o "$bin_dir/optimizer"
+g++ -std=c++17 "src/JAgen.c++" -o "$bin_dir/jagen"
 

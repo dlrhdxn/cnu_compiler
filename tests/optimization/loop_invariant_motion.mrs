@@ -1,0 +1,17 @@
+// Expected output:
+// 105
+fn calculate(count: i32, factor: i32) -> i32 {
+    let mut index: i32 = 0;
+    let mut total: i32 = 0;
+
+    while index < count {
+        total = total + factor * 7;
+        index = index + 1;
+    }
+
+    return total;
+}
+
+fn main() {
+    print(calculate(5, 3));
+}
